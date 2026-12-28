@@ -8,9 +8,10 @@ interface SelectionState {
 
 interface SelectionPopoverProps {
   containerRef: RefObject<HTMLElement | null>;
-  onTranslate: (text: string) => void;
+  onTranslate?: (text: string) => void;
   onAsk: (text: string) => void;
   onExpandLiterature: (text: string) => void;
+  showTranslate?: boolean;
 }
 
 export function SelectionPopover({
@@ -18,6 +19,7 @@ export function SelectionPopover({
   onTranslate,
   onAsk,
   onExpandLiterature,
+  showTranslate = true,
 }: SelectionPopoverProps) {
   const [selection, setSelection] = useState<SelectionState | null>(null);
 
@@ -121,19 +123,23 @@ export function SelectionPopover({
       }}
       className="fixed z-50 flex items-center bg-[#1E1D1B] text-[#FAF9F6] rounded-full px-1.5 py-1 shadow-[0_8px_24px_rgba(27,26,24,0.22)] text-[12.5px] select-none"
     >
-      <button
-        type="button"
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={() => {
-          const text = selection.text;
-          clearSelection();
-          onTranslate(text);
-        }}
-        className="px-2.5 py-1 rounded-full hover:bg-white/12 transition-colors"
-      >
-        翻译
-      </button>
-      <span className="w-px h-3 bg-white/18" aria-hidden="true" />
+      {showTranslate && onTranslate && (
+        <>
+          <button
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              const text = selection.text;
+              clearSelection();
+              onTranslate(text);
+            }}
+            className="px-2.5 py-1 rounded-full hover:bg-white/12 transition-colors"
+          >
+            翻译
+          </button>
+          <span className="w-px h-3 bg-white/18" aria-hidden="true" />
+        </>
+      )}
       <button
         type="button"
         onMouseDown={(e) => e.preventDefault()}

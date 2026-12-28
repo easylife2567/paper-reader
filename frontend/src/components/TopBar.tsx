@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { formatYearVenue, READING_STATUS_OPTIONS } from "../lib/format";
-import type { Paper, ReadingStatus, TopicSummary } from "../types/api";
+import type { LayoutMode, Paper, ReadingStatus, TopicSummary } from "../types/api";
 import { FavoriteButton } from "./FavoriteButton";
 
 interface TopBarProps {
@@ -11,6 +11,8 @@ interface TopBarProps {
   previousPaper: { title: string } | null;
   isAnchor: boolean;
   isLibraryOpen: boolean;
+  showCompareToggle: boolean;
+  layoutMode: LayoutMode;
   readingStatus: ReadingStatus;
   displayName?: string | null;
   isUpdatingStatus: boolean;
@@ -19,6 +21,7 @@ interface TopBarProps {
   onGoBack: () => void;
   onSelectTopic: (topicId: string) => void;
   onOpenNewSeed: () => void;
+  onToggleCompare: () => void;
   onToggleLibrary: () => void;
   onToggleFavorite: (paper: Paper) => void;
   onChangeStatus: (status: ReadingStatus) => void;
@@ -34,6 +37,8 @@ export function TopBar({
   previousPaper,
   isAnchor,
   isLibraryOpen,
+  showCompareToggle,
+  layoutMode,
   readingStatus,
   displayName,
   isUpdatingStatus,
@@ -42,6 +47,7 @@ export function TopBar({
   onGoBack,
   onSelectTopic,
   onOpenNewSeed,
+  onToggleCompare,
   onToggleLibrary,
   onToggleFavorite,
   onChangeStatus,
@@ -180,8 +186,30 @@ export function TopBar({
         </div>
       </div>
 
-      {/* Right: Library entry + Quiet reading status + Settings + Sidebar toggle */}
+      {/* Right: Compare toggle + Library entry + Quiet reading status + Settings + Sidebar toggle */}
       <div className="flex items-center gap-2 shrink-0">
+        {showCompareToggle && (
+          <>
+            <button
+              type="button"
+              onClick={onToggleCompare}
+              className={`px-2.5 py-1 text-[12.5px] rounded-md transition-colors ${
+                layoutMode === "compare"
+                  ? "text-[#1B1A18] font-medium bg-[#EFECE5]"
+                  : "text-[#5C5852] hover:text-[#1B1A18] hover:bg-[#F2EFE8]"
+              }`}
+              title={
+                layoutMode === "compare"
+                  ? "收起原文，回到精读视图（Esc）"
+                  : "左右对照论文原文与中文精读"
+              }
+            >
+              {layoutMode === "compare" ? "收起原文" : "对照原文"}
+            </button>
+            <span className="h-3.5 w-px bg-[#E0DCD3]" aria-hidden="true" />
+          </>
+        )}
+
         <button
           type="button"
           onClick={onToggleLibrary}

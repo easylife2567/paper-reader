@@ -1,12 +1,10 @@
 import { AskTab, type AskTurn } from "./sidebar/AskTab";
 import { RecommendTab } from "./sidebar/RecommendTab";
-import { SummaryTab } from "./sidebar/SummaryTab";
 import { TimelineTab } from "./sidebar/TimelineTab";
 import { TranslateTab, type TranslationEntry } from "./sidebar/TranslateTab";
 import type {
   FeedbackAction,
   Paper,
-  PaperSummaryCard,
   ReadingStatus,
   RecommendationItem,
   SidebarTabId,
@@ -17,9 +15,8 @@ import type {
 const TABS: Array<{ id: SidebarTabId; label: string }> = [
   { id: "recommend", label: "推荐" },
   { id: "timeline", label: "脉络" },
-  { id: "summary", label: "总结" },
-  { id: "translate", label: "翻译" },
   { id: "ask", label: "问 AI" },
+  { id: "translate", label: "翻译" },
 ];
 
 interface SidebarProps {
@@ -27,6 +24,8 @@ interface SidebarProps {
   onSelectTab: (tab: SidebarTabId) => void;
   activePaper: Paper;
   currentPage: number;
+  overlay?: boolean;
+  onCloseOverlay?: () => void;
   // Recommend
   recommendations: TopicRecommendations | null;
   recLoading: boolean;
@@ -46,12 +45,6 @@ interface SidebarProps {
   isTreeOpen: boolean;
   onToggleTreeView: () => void;
   onRefreshTimeline: () => void;
-  // Summary
-  summary: PaperSummaryCard | null;
-  summaryChecking: boolean;
-  summaryLoading: boolean;
-  summaryError: string | null;
-  onGenerateSummary: (refresh: boolean) => void;
   // Translate
   translations: TranslationEntry[];
   translateLoading: boolean;
@@ -77,6 +70,8 @@ export function Sidebar({
   onSelectTab,
   activePaper,
   currentPage,
+  overlay = false,
+  onCloseOverlay,
   recommendations,
   recLoading,
   recError,
@@ -94,11 +89,6 @@ export function Sidebar({
   isTreeOpen,
   onToggleTreeView,
   onRefreshTimeline,
-  summary,
-  summaryChecking,
-  summaryLoading,
-  summaryError,
-  onGenerateSummary,
   translations,
   translateLoading,
   translateError,
@@ -116,35 +106,55 @@ export function Sidebar({
   onOpenSettings,
 }: SidebarProps) {
   return (
-    <aside className="w-[340px] lg:w-[370px] xl:w-[400px] shrink-0 h-full min-h-0 bg-[#FAF9F6] border-l border-[#E6E2DA] flex flex-col">
+    <aside
+      className={`${
+        overlay
+          ? "w-[350px] max-w-[88vw] shadow-[-10px_0_32px_rgba(27,26,24,0.09)]"
+          : "w-[32%] min-w-[310px] max-w-[440px]"
+      } shrink-0 h-full min-h-0 bg-[#FAF9F6] border-l border-[#E6E2DA] flex flex-col`}
+    >
       {/* Single quiet underline tab bar */}
       <nav
         aria-label="侧边栏视图"
-        className="h-10 shrink-0 px-5 border-b border-[#E6E2DA] flex items-center gap-5 select-none"
+        className="h-10 shrink-0 px-5 border-b border-[#E6E2DA] flex items-center justify-between gap-2 select-none"
       >
-        {TABS.map((tab) => {
-          const active = tab.id === activeTab;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => onSelectTab(tab.id)}
-              className={`relative h-full text-[13px] transition-colors ${
-                active
-                  ? "text-[#1B1A18] font-medium"
-                  : "text-[#8C877E] hover:text-[#4C4943]"
-              }`}
-            >
-              {tab.label}
-              {active && (
-                <span
-                  className="absolute left-0 right-0 bottom-0 h-[1.5px] bg-[#1B1A18]"
-                  aria-hidden="true"
-                />
-              )}
-            </button>
-          );
-        })}
+        <div className="h-full flex items-center gap-5">
+          {TABS.map((tab) => {
+            const active = tab.id === activeTab;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => onSelectTab(tab.id)}
+                className={`relative h-full text-[13px] transition-colors ${
+                  active
+                    ? "text-[#1B1A18] font-medium"
+                    : "text-[#8C877E] hover:text-[#4C4943]"
+                }`}
+              >
+                {tab.label}
+                {active && (
+                  <span
+                    className="absolute left-0 right-0 bottom-0 h-[1.5px] bg-[#1B1A18]"
+                    aria-hidden="true"
+                  />
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {overlay && onCloseOverlay && (
+          <button
+            type="button"
+            onClick={onCloseOverlay}
+            aria-label="收起侧栏"
+            title="收起侧栏"
+            className="text-[15px] leading-none text-[#8C877E] hover:text-[#1B1A18] px-1 py-0.5 rounded transition-colors"
+          >
+            ×
+          </button>
+        )}
       </nav>
 
       {/* Active tab body */}
@@ -185,13 +195,18 @@ export function Sidebar({
           />
         )}
 
-        {activeTab === "summary" && (
-          <SummaryTab
-            summary={summary}
-            checkingCache={summaryChecking}
-            loading={summaryLoading}
-            errorMessage={summaryError}
-            onGenerate={onGenerateSummary}
+        {activeTab === "ask" && (
+          <AskTab
+            turns={askTurns}
+            draftQuote={askDraftQuote}
+            loading={askLoading}
+            expandingId={askExpandingId}
+            errorMessage={askError}
+            hasPdf={activePaper.has_pdf}
+            onClearDraftQuote={onClearAskQuote}
+            onSubmitQuestion={onSubmitAsk}
+            onJumpToPage={onJumpToPage}
+            onExpandFromTurn={onExpandFromTurn}
             onOpenSettings={onOpenSettings}
           />
         )}
@@ -206,22 +221,6 @@ export function Sidebar({
             currentPage={currentPage}
             onTranslateCurrentPage={onTranslateCurrentPage}
             onClearHistory={onClearTranslations}
-            onOpenSettings={onOpenSettings}
-          />
-        )}
-
-        {activeTab === "ask" && (
-          <AskTab
-            turns={askTurns}
-            draftQuote={askDraftQuote}
-            loading={askLoading}
-            expandingId={askExpandingId}
-            errorMessage={askError}
-            hasPdf={activePaper.has_pdf}
-            onClearDraftQuote={onClearAskQuote}
-            onSubmitQuestion={onSubmitAsk}
-            onJumpToPage={onJumpToPage}
-            onExpandFromTurn={onExpandFromTurn}
             onOpenSettings={onOpenSettings}
           />
         )}

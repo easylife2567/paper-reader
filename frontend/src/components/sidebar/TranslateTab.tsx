@@ -223,7 +223,7 @@ export function TranslateTab({
 
       {!loading && entries.length === 0 && !errorMessage && (
         <p className="py-6 text-[13px] leading-[1.65] text-[#8C877E]">
-          在左侧选中任意段落并点击「翻译」，或点击上方一键翻译当前页。
+          在对照原文中划选任意段落点击「翻译」，或点击上方一键翻译当前页。
         </p>
       )}
 

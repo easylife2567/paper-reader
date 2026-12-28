@@ -256,9 +256,9 @@ export function PdfReader({
         const vp = firstPage.getViewport({ scale: 1 });
         setBaseSize({ width: vp.width, height: vp.height });
 
-        // Fit comfortably inside container width on first load
-        const containerWidth = scrollRef.current?.clientWidth ?? 820;
-        const targetWidth = Math.max(480, Math.min(820, containerWidth - 72));
+        // Fit comfortably inside container width on first load (works in both full and 45% compare panes)
+        const containerWidth = scrollRef.current?.clientWidth ?? 640;
+        const targetWidth = Math.max(320, Math.min(820, containerWidth - 56));
         const fitScale = Math.max(
           MIN_SCALE,
           Math.min(1.5, Number((targetWidth / vp.width).toFixed(2))),
@@ -297,9 +297,18 @@ export function PdfReader({
     (targetPage: number, highlight = false) => {
       if (numPages <= 0) return;
       const clamped = Math.max(1, Math.min(numPages, targetPage));
-      const el = pageElementsRef.current.get(clamped);
-      if (el) {
-        el.scrollIntoView({ behavior: "smooth", block: "start" });
+      const doScroll = () => {
+        const el = pageElementsRef.current.get(clamped);
+        if (el) {
+          el.scrollIntoView({ behavior: "smooth", block: "start" });
+          return true;
+        }
+        return false;
+      };
+      if (!doScroll()) {
+        window.requestAnimationFrame(() => {
+          doScroll();
+        });
       }
       setCurrentPage(clamped);
       setPageInput(String(clamped));
@@ -307,7 +316,7 @@ export function PdfReader({
         setHighlightedPage(clamped);
         window.setTimeout(() => {
           setHighlightedPage((prev) => (prev === clamped ? null : prev));
-        }, 1400);
+        }, 1600);
       }
     },
     [numPages],

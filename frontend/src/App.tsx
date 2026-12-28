@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AbstractPaperView } from "./components/AbstractPaperView";
+import { DigestView, type DigestExpandRequest } from "./components/DigestView";
 import { LibraryView } from "./components/LibraryView";
 import { LiteratureTreeView } from "./components/LiteratureTreeView";
 import { LoginPortal } from "./components/LoginPortal";
@@ -16,9 +17,9 @@ import {
   createQuestionBranch,
   createTopic,
   fetchPaperPdfFromArxiv,
-  generatePaperSummary,
+  generatePaperDigest,
   getAuthStatus,
-  getCachedPaperSummary,
+  getCachedPaperDigest,
   getPaper,
   getPaperPdfUrl,
   getTopicDetail,
@@ -40,9 +41,10 @@ import { buildQuestionTextFromSelection } from "./lib/format";
 import type {
   AuthStatus,
   FeedbackAction,
+  LayoutMode,
   LibraryPaperItem,
   Paper,
-  PaperSummaryCard,
+  PaperDigest,
   ReadingState,
   ReadingStatus,
   RecommendationItem,
@@ -140,9 +142,11 @@ export function App() {
   const [isImportingSeed, setIsImportingSeed] = useState(false);
   const [seedError, setSeedError] = useState<string | null>(null);
 
-  // Layout & modals
+  // Layout & modals (Plan D dual-mode focus workspace: default 'digest' | 'compare')
   const [mainView, setMainView] = useState<MainViewMode>("reader");
+  const [layoutMode, setLayoutMode] = useState<LayoutMode>("digest");
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readStoredSidebarOpen);
+  const [compareSidebarOpen, setCompareSidebarOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<SidebarTabId>("recommend");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialFocus, setSettingsInitialFocus] = useState<"llm" | "seed">("llm");
@@ -193,16 +197,20 @@ export function App() {
   const [timelineLoading, setTimelineLoading] = useState(false);
   const [timelineError, setTimelineError] = useState<string | null>(null);
 
-  // Per-paper AI states (cached in memory across tab/paper switches; summary also synced from disk cache)
-  const [summariesByPaper, setSummariesByPaper] = useState<
-    Record<string, PaperSummaryCard | null>
+  // Per-paper AI states (cached in memory across tab/paper switches; digest also synced from disk cache)
+  const [digestsByPaper, setDigestsByPaper] = useState<
+    Record<string, PaperDigest | null>
   >({});
-  const summariesByPaperRef = useRef<Record<string, PaperSummaryCard | null>>({});
-  summariesByPaperRef.current = summariesByPaper;
+  const digestsByPaperRef = useRef<Record<string, PaperDigest | null>>({});
+  digestsByPaperRef.current = digestsByPaper;
 
-  const [summaryCheckingPaperId, setSummaryCheckingPaperId] = useState<string | null>(null);
-  const [summaryLoadingPaperId, setSummaryLoadingPaperId] = useState<string | null>(null);
-  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [digestCheckingPaperId, setDigestCheckingPaperId] = useState<string | null>(null);
+  const [digestLoadingPaperId, setDigestLoadingPaperId] = useState<string | null>(null);
+  const [digestError, setDigestError] = useState<string | null>(null);
+  const [digestExpandingKey, setDigestExpandingKey] = useState<string | null>(null);
+  const [digestExpandedByPaper, setDigestExpandedByPaper] = useState<
+    Record<string, Record<string, boolean>>
+  >({});
 
   const [translationsByPaper, setTranslationsByPaper] = useState<
     Record<string, TranslationEntry[]>
@@ -538,7 +546,7 @@ export function App() {
         setActivePaper(null);
       }
 
-      setSummaryError(null);
+      setDigestError(null);
       setTranslateError(null);
       setAskError(null);
       setAskDraftQuote(null);
@@ -549,28 +557,28 @@ export function App() {
     [recordNavigation, refreshRecommendations, refreshTimeline],
   );
 
-  // Hydrate cached summary from backend read-only endpoint when active paper changes
+  // Hydrate cached digest from backend read-only endpoint when active paper changes (never invokes LLM)
   useEffect(() => {
     const paperId = activePaper?.id;
     if (!paperId) return;
 
-    setSummaryError(null);
-    if (summariesByPaperRef.current[paperId] !== undefined) {
+    setDigestError(null);
+    if (digestsByPaperRef.current[paperId] !== undefined) {
       return;
     }
 
     let cancelled = false;
-    setSummaryCheckingPaperId(paperId);
+    setDigestCheckingPaperId(paperId);
 
-    void getCachedPaperSummary(paperId)
+    void getCachedPaperDigest(paperId)
       .then((res) => {
-        setSummariesByPaper((prev) => {
-          if (prev[paperId] && !(res.cached && res.summary)) {
+        setDigestsByPaper((prev) => {
+          if (prev[paperId] && !(res.cached && res.digest)) {
             return prev;
           }
           return {
             ...prev,
-            [paperId]: res.cached && res.summary ? res.summary : null,
+            [paperId]: res.cached && res.digest ? res.digest : null,
           };
         });
       })
@@ -579,7 +587,7 @@ export function App() {
       })
       .finally(() => {
         if (!cancelled) {
-          setSummaryCheckingPaperId((prev) => (prev === paperId ? null : prev));
+          setDigestCheckingPaperId((prev) => (prev === paperId ? null : prev));
         }
       });
 
@@ -587,6 +595,32 @@ export function App() {
       cancelled = true;
     };
   }, [activePaper?.id]);
+
+  // Press Escape in compare mode (when no input is focused and settings closed) to return smoothly to digest mode
+  useEffect(() => {
+    if (layoutMode !== "compare" || mainView !== "reader" || settingsOpen) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl) {
+        const tag = activeEl.tagName;
+        if (
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          activeEl.isContentEditable
+        ) {
+          return;
+        }
+      }
+      setLayoutMode("digest");
+      setCompareSidebarOpen(false);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [layoutMode, mainView, settingsOpen]);
 
   // Startup auth check before touching workspace or URL parameters
   useEffect(() => {
@@ -764,7 +798,7 @@ export function App() {
 
       const restore = async () => {
         setMainView("reader");
-        setSummaryError(null);
+        setDigestError(null);
         setTranslateError(null);
         setAskError(null);
         setAskDraftQuote(null);
@@ -919,7 +953,7 @@ export function App() {
   const handleOpenPaper = async (paper: Paper, recItem?: RecommendationItem) => {
     const seq = ++navSeqRef.current;
     setMainView("reader");
-    setSummaryError(null);
+    setDigestError(null);
     setTranslateError(null);
     setAskError(null);
     setAskDraftQuote(null);
@@ -1119,7 +1153,8 @@ export function App() {
     setActivePaper(updated);
     setPaperStartPage(startPage);
     setCurrentPage(startPage);
-    setSummariesByPaper((prev) => ({ ...prev, [updated.id]: null }));
+    setDigestsByPaper((prev) => ({ ...prev, [updated.id]: null }));
+    showQuietToast("PDF 已获取，可基于全文重新生成精读");
   };
 
   const handleUploadPdf = async (file: File) => {
@@ -1128,23 +1163,67 @@ export function App() {
     setActivePaper(updated);
     setPaperStartPage(1);
     setCurrentPage(1);
-    setSummariesByPaper((prev) => ({ ...prev, [updated.id]: null }));
+    setDigestsByPaper((prev) => ({ ...prev, [updated.id]: null }));
+    showQuietToast("PDF 已上传，可基于全文重新生成精读");
   };
 
-  const handleGenerateSummary = async (refresh: boolean) => {
+  const handleGenerateDigest = async (refresh: boolean) => {
     if (!activePaper) return;
     const targetPaperId = activePaper.id;
-    setSummaryLoadingPaperId(targetPaperId);
-    setSummaryError(null);
+    setDigestLoadingPaperId(targetPaperId);
+    setDigestError(null);
     try {
-      const card = await generatePaperSummary(targetPaperId, refresh);
-      setSummariesByPaper((prev) => ({ ...prev, [targetPaperId]: card }));
+      const nextDigest = await generatePaperDigest(targetPaperId, refresh);
+      setDigestsByPaper((prev) => ({ ...prev, [targetPaperId]: nextDigest }));
+      setDigestExpandedByPaper((prev) => ({ ...prev, [targetPaperId]: {} }));
     } catch (err) {
       if (activePaperRef.current?.id === targetPaperId) {
-        setSummaryError(err instanceof Error ? err.message : "生成总结失败");
+        setDigestError(err instanceof Error ? err.message : "生成文献精读失败");
       }
     } finally {
-      setSummaryLoadingPaperId((prev) => (prev === targetPaperId ? null : prev));
+      setDigestLoadingPaperId((prev) => (prev === targetPaperId ? null : prev));
+    }
+  };
+
+  const openSidebarForAction = useCallback(() => {
+    if (mainView === "reader" && layoutMode === "compare") {
+      setCompareSidebarOpen(true);
+    } else {
+      persistSidebarOpen(true);
+    }
+  }, [layoutMode, mainView]);
+
+  const handleToggleCompare = useCallback(() => {
+    setCompareSidebarOpen(false);
+    setLayoutMode((prev) => (prev === "compare" ? "digest" : "compare"));
+  }, []);
+
+  const handleExpandFromDigest = async (req: DigestExpandRequest) => {
+    if (!currentTopic || !activePaper) return;
+    const targetPaperId = activePaper.id;
+    setDigestExpandingKey(req.key);
+    try {
+      await createQuestionBranch(currentTopic.id, {
+        text: req.question,
+        anchor_paper_id: currentTopic.anchor_paper_id ?? activePaper.id,
+        quote_snippet: req.quoteSnippet ?? null,
+        direction: req.direction,
+      });
+      await Promise.all([
+        refreshRecommendations(currentTopic.id),
+        refreshTimeline(currentTopic.id),
+      ]);
+      setDigestExpandedByPaper((prev) => ({
+        ...prev,
+        [targetPaperId]: { ...(prev[targetPaperId] ?? {}), [req.key]: true },
+      }));
+      openSidebarForAction();
+      setActiveTab("recommend");
+      showQuietToast("已在推荐栏生成疑问拓展分支");
+    } catch (err) {
+      showQuietToast(err instanceof Error ? err.message : "拓展文献失败");
+    } finally {
+      setDigestExpandingKey((prev) => (prev === req.key ? null : prev));
     }
   };
 
@@ -1171,20 +1250,20 @@ export function App() {
   };
 
   const handleTranslateSelection = (text: string) => {
-    persistSidebarOpen(true);
+    openSidebarForAction();
     setActiveTab("translate");
     void runTranslate({ text });
   };
 
   const handleAskSelection = (text: string) => {
-    persistSidebarOpen(true);
+    openSidebarForAction();
     setActiveTab("ask");
     setAskDraftQuote(text);
   };
 
   const handleExpandSelection = async (text: string) => {
     if (!currentTopic || !activePaper) return;
-    persistSidebarOpen(true);
+    openSidebarForAction();
     setActiveTab("recommend");
     setRecLoading(true);
     setRecError(null);
@@ -1199,6 +1278,7 @@ export function App() {
         refreshRecommendations(currentTopic.id),
         refreshTimeline(currentTopic.id),
       ]);
+      showQuietToast("已在推荐栏生成疑问拓展分支");
     } catch (err) {
       setRecError(err instanceof Error ? err.message : "拓展文献失败");
       setRecLoading(false);
@@ -1257,7 +1337,13 @@ export function App() {
   };
 
   const handleJumpToPage = (page: number) => {
-    setJumpRequest((prev) => ({ page, seq: (prev?.seq ?? 0) + 1 }));
+    const safePage = Math.max(1, page);
+    setMainView("reader");
+    setLayoutMode("compare");
+    setCompareSidebarOpen(false);
+    setPaperStartPage(safePage);
+    setCurrentPage(safePage);
+    setJumpRequest((prev) => ({ page: safePage, seq: (prev?.seq ?? 0) + 1 }));
   };
 
   const handleAuthenticated = (nextStatus: AuthStatus) => {
@@ -1392,6 +1478,59 @@ export function App() {
         ? navStack[navIndex - 1] ?? null
         : null;
 
+  const isCompareMode = mainView === "reader" && layoutMode === "compare";
+  const effectiveSidebarOpen = isCompareMode ? compareSidebarOpen : sidebarOpen;
+
+  const sidebarProps = {
+    activeTab,
+    onSelectTab: (tab: SidebarTabId) => {
+      setActiveTab(tab);
+      if (tab === "timeline" && currentTopic) {
+        void refreshTimeline(currentTopic.id);
+      }
+    },
+    activePaper,
+    currentPage,
+    recommendations,
+    recLoading,
+    recError,
+    readingStatusMap,
+    busyPaperId,
+    onOpenPaper: (paper: Paper, item?: RecommendationItem) =>
+      void handleOpenPaper(paper, item),
+    onSetAnchor: (paper: Paper) => void handleSetAnchor(paper),
+    onToggleFavorite: (paper: Paper) => void handleToggleFavorite(paper),
+    onFeedback: (item: RecommendationItem, action: FeedbackAction) =>
+      void handleFeedback(item, action),
+    onDismissQuestion: (qid: string) => void handleDismissQuestion(qid),
+    onRefreshRecommendations: () => void refreshRecommendations(currentTopic.id),
+    timeline,
+    timelineLoading,
+    timelineError,
+    isTreeOpen: mainView === "tree",
+    onToggleTreeView: handleToggleTreeView,
+    onRefreshTimeline: () => void refreshTimeline(currentTopic.id),
+    translations: translationsByPaper[activePaper.id] ?? [],
+    translateLoading,
+    translateError,
+    onTranslateCurrentPage: () => void runTranslate({ page: currentPage }),
+    onClearTranslations: () =>
+      setTranslationsByPaper((prev) => ({ ...prev, [activePaper.id]: [] })),
+    askTurns: askTurnsByPaper[activePaper.id] ?? [],
+    askDraftQuote,
+    askLoading,
+    askExpandingId,
+    askError,
+    onClearAskQuote: () => setAskDraftQuote(null),
+    onSubmitAsk: handleSubmitAsk,
+    onJumpToPage: handleJumpToPage,
+    onExpandFromTurn: handleExpandFromTurn,
+    onOpenSettings: () => {
+      setSettingsInitialFocus("llm");
+      setSettingsOpen(true);
+    },
+  };
+
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#FAF9F6]">
       <TopBar
@@ -1401,11 +1540,13 @@ export function App() {
         previousPaper={previousEntry ? { title: previousEntry.title } : null}
         isAnchor={isAnchor}
         isLibraryOpen={mainView === "library"}
+        showCompareToggle={mainView === "reader"}
+        layoutMode={layoutMode}
         readingStatus={currentStatus}
         displayName={authStatus.display_name}
         isUpdatingStatus={isUpdatingStatus}
         isSwitchingAnchor={isSwitchingAnchor}
-        sidebarOpen={sidebarOpen}
+        sidebarOpen={effectiveSidebarOpen}
         onGoBack={handleGoBack}
         onSelectTopic={(topicId) => {
           setMainView("reader");
@@ -1415,6 +1556,7 @@ export function App() {
           setSettingsInitialFocus("seed");
           setSettingsOpen(true);
         }}
+        onToggleCompare={handleToggleCompare}
         onToggleLibrary={handleToggleLibrary}
         onToggleFavorite={(paper) => void handleToggleFavorite(paper)}
         onChangeStatus={(status) => void handleChangeStatus(status)}
@@ -1423,11 +1565,17 @@ export function App() {
           setSettingsInitialFocus("llm");
           setSettingsOpen(true);
         }}
-        onToggleSidebar={() => persistSidebarOpen(!sidebarOpen)}
+        onToggleSidebar={() => {
+          if (isCompareMode) {
+            setCompareSidebarOpen((v) => !v);
+          } else {
+            persistSidebarOpen(!sidebarOpen);
+          }
+        }}
       />
 
-      <div className="flex-1 min-h-0 flex">
-        {/* Primary canvas: Reader / Quiet Library / Bidirectional Literature Tree */}
+      <div className="relative flex-1 min-h-0 flex overflow-hidden">
+        {/* Primary canvas: Dual-mode Digest/Compare Reader | Quiet Library | Bidirectional Literature Tree */}
         <main className="flex-1 min-w-0 h-full min-h-0">
           {mainView === "library" ? (
             <LibraryView
@@ -1449,88 +1597,90 @@ export function App() {
               onToggleFavorite={(paper) => void handleToggleFavorite(paper)}
               onBackToReader={() => setMainView("reader")}
             />
-          ) : activePaper.has_pdf ? (
-            <PdfReader
-              paperId={activePaper.id}
-              pdfUrl={getPaperPdfUrl(activePaper.id)}
-              initialPage={paperStartPage}
-              jumpRequest={jumpRequest}
-              readingStatus={currentStatus}
-              onPageChange={handlePageChange}
-              onMarkStatus={(status) => void handleChangeStatus(status)}
-              onTranslateSelection={handleTranslateSelection}
-              onAskSelection={handleAskSelection}
-              onExpandSelection={(text) => void handleExpandSelection(text)}
-            />
           ) : (
-            <AbstractPaperView
-              paper={activePaper}
-              readingStatus={currentStatus}
-              onFetchArxivPdf={handleFetchArxivPdf}
-              onUploadPdf={handleUploadPdf}
-              onMarkStatus={(status) => void handleChangeStatus(status)}
-              onTranslateSelection={handleTranslateSelection}
-              onAskSelection={handleAskSelection}
-              onExpandSelection={(text) => void handleExpandSelection(text)}
-            />
+            <div className="flex h-full min-h-0 w-full overflow-hidden">
+              {/* Left original source pane: collapsed (0%) in digest mode, 45% in compare mode */}
+              <div
+                aria-hidden={!isCompareMode}
+                className={`h-full min-h-0 shrink-0 overflow-hidden transition-[width,opacity] duration-300 ease-out ${
+                  isCompareMode
+                    ? "w-[45%] opacity-100 border-r border-[#E6E2DA]"
+                    : "w-0 opacity-0 border-r-0 pointer-events-none"
+                }`}
+              >
+                {isCompareMode &&
+                  (activePaper.has_pdf ? (
+                    <PdfReader
+                      paperId={activePaper.id}
+                      pdfUrl={getPaperPdfUrl(activePaper.id)}
+                      initialPage={paperStartPage}
+                      jumpRequest={jumpRequest}
+                      readingStatus={currentStatus}
+                      onPageChange={handlePageChange}
+                      onMarkStatus={(status) => void handleChangeStatus(status)}
+                      onTranslateSelection={handleTranslateSelection}
+                      onAskSelection={handleAskSelection}
+                      onExpandSelection={(text) => void handleExpandSelection(text)}
+                    />
+                  ) : (
+                    <AbstractPaperView
+                      paper={activePaper}
+                      readingStatus={currentStatus}
+                      onFetchArxivPdf={handleFetchArxivPdf}
+                      onUploadPdf={handleUploadPdf}
+                      onMarkStatus={(status) => void handleChangeStatus(status)}
+                      onTranslateSelection={handleTranslateSelection}
+                      onAskSelection={handleAskSelection}
+                      onExpandSelection={(text) => void handleExpandSelection(text)}
+                    />
+                  ))}
+              </div>
+
+              {/* Main / right editorial digest pane (~68% in digest mode with sidebar, 55% in compare mode) */}
+              <div className="flex-1 min-w-0 h-full min-h-0">
+                <DigestView
+                  paper={activePaper}
+                  digest={digestsByPaper[activePaper.id] ?? null}
+                  checkingCache={digestCheckingPaperId === activePaper.id}
+                  loading={digestLoadingPaperId === activePaper.id}
+                  errorMessage={digestError}
+                  layoutMode={layoutMode}
+                  readingStatus={currentStatus}
+                  expandingKey={digestExpandingKey}
+                  expandedKeys={digestExpandedByPaper[activePaper.id] ?? {}}
+                  onGenerate={(refresh) => void handleGenerateDigest(refresh)}
+                  onJumpToPage={handleJumpToPage}
+                  onToggleCompare={handleToggleCompare}
+                  onFetchArxivPdf={handleFetchArxivPdf}
+                  onUploadPdf={handleUploadPdf}
+                  onExpandItem={handleExpandFromDigest}
+                  onMarkStatus={(status) => void handleChangeStatus(status)}
+                  onAskSelection={handleAskSelection}
+                  onExpandSelection={(text) => void handleExpandSelection(text)}
+                  onOpenSettings={() => {
+                    setSettingsInitialFocus("llm");
+                    setSettingsOpen(true);
+                  }}
+                />
+              </div>
+            </div>
           )}
         </main>
 
-        {/* Quiet unified sidebar (hidden in Library view to preserve wide academic breathing room) */}
-        {sidebarOpen && mainView !== "library" && (
-          <Sidebar
-            activeTab={activeTab}
-            onSelectTab={(tab) => {
-              setActiveTab(tab);
-              if (tab === "timeline" && currentTopic) {
-                void refreshTimeline(currentTopic.id);
-              }
-            }}
-            activePaper={activePaper}
-            currentPage={currentPage}
-            recommendations={recommendations}
-            recLoading={recLoading}
-            recError={recError}
-            readingStatusMap={readingStatusMap}
-            busyPaperId={busyPaperId}
-            onOpenPaper={(paper, item) => void handleOpenPaper(paper, item)}
-            onSetAnchor={(paper) => void handleSetAnchor(paper)}
-            onToggleFavorite={(paper) => void handleToggleFavorite(paper)}
-            onFeedback={(item, action) => void handleFeedback(item, action)}
-            onDismissQuestion={(qid) => void handleDismissQuestion(qid)}
-            onRefreshRecommendations={() => void refreshRecommendations(currentTopic.id)}
-            timeline={timeline}
-            timelineLoading={timelineLoading}
-            timelineError={timelineError}
-            isTreeOpen={mainView === "tree"}
-            onToggleTreeView={handleToggleTreeView}
-            onRefreshTimeline={() => void refreshTimeline(currentTopic.id)}
-            summary={summariesByPaper[activePaper.id] ?? null}
-            summaryChecking={summaryCheckingPaperId === activePaper.id}
-            summaryLoading={summaryLoadingPaperId === activePaper.id}
-            summaryError={summaryError}
-            onGenerateSummary={(refresh) => void handleGenerateSummary(refresh)}
-            translations={translationsByPaper[activePaper.id] ?? []}
-            translateLoading={translateLoading}
-            translateError={translateError}
-            onTranslateCurrentPage={() => void runTranslate({ page: currentPage })}
-            onClearTranslations={() =>
-              setTranslationsByPaper((prev) => ({ ...prev, [activePaper.id]: [] }))
-            }
-            askTurns={askTurnsByPaper[activePaper.id] ?? []}
-            askDraftQuote={askDraftQuote}
-            askLoading={askLoading}
-            askExpandingId={askExpandingId}
-            askError={askError}
-            onClearAskQuote={() => setAskDraftQuote(null)}
-            onSubmitAsk={handleSubmitAsk}
-            onJumpToPage={handleJumpToPage}
-            onExpandFromTurn={handleExpandFromTurn}
-            onOpenSettings={() => {
-              setSettingsInitialFocus("llm");
-              setSettingsOpen(true);
-            }}
-          />
+        {/* Quiet docked sidebar in default digest/tree view (~32% width) */}
+        {!isCompareMode && sidebarOpen && mainView !== "library" && (
+          <Sidebar {...sidebarProps} />
+        )}
+
+        {/* Lightweight overlay drawer sidebar when manually invoked in compare mode */}
+        {isCompareMode && compareSidebarOpen && (
+          <div className="absolute top-0 right-0 bottom-0 z-30 flex">
+            <Sidebar
+              {...sidebarProps}
+              overlay
+              onCloseOverlay={() => setCompareSidebarOpen(false)}
+            />
+          </div>
         )}
       </div>
 

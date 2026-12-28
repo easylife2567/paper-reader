@@ -101,10 +101,15 @@ def summary_cache_path(cache_dir: Path, paper_id: str) -> Path:
     return cache_dir / f"summary_{paper_id}.json"
 
 
+def digest_cache_path(cache_dir: Path, paper_id: str) -> Path:
+    return cache_dir / f"digest_{paper_id}.json"
+
+
 def invalidate_paper_caches(cache_dir: Path, paper_id: str) -> None:
     targets = [
         pages_cache_path(cache_dir, paper_id),
         summary_cache_path(cache_dir, paper_id),
+        digest_cache_path(cache_dir, paper_id),
         cache_dir / f"export_{paper_id}_side_by_side.json",
         cache_dir / f"export_{paper_id}_translated_only.json",
     ]

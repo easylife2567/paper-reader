@@ -25,9 +25,10 @@ export type FeedbackAction =
 export type SidebarTabId =
   | "recommend"
   | "timeline"
-  | "summary"
-  | "translate"
-  | "ask";
+  | "ask"
+  | "translate";
+
+export type LayoutMode = "digest" | "compare";
 
 export interface TopicSummary {
   id: string;
@@ -270,6 +271,61 @@ export interface PaperSummaryCard {
 export interface PaperSummaryCacheResponse {
   cached: boolean;
   summary: PaperSummaryCard | null;
+}
+
+export type DigestSource = "full_text" | "abstract_only";
+
+export interface DigestTextBlock {
+  text: string;
+  pages: number[];
+}
+
+export interface DigestMethodStep {
+  title: string;
+  detail: string;
+  pages: number[];
+}
+
+export interface DigestKeyResult {
+  finding: string;
+  evidence: string;
+  pages: number[];
+}
+
+export interface DigestLimitation {
+  point: string;
+  pages: number[];
+}
+
+export interface DigestPrerequisite {
+  concept: string;
+  why: string;
+  pages: number[];
+}
+
+export interface DigestFollowUpQuestion {
+  question: string;
+  direction: QuestionDirection;
+}
+
+export interface PaperDigest {
+  paper_id: string;
+  source: DigestSource;
+  one_liner: string;
+  problem: DigestTextBlock;
+  intuition: DigestTextBlock;
+  method_steps: DigestMethodStep[];
+  key_results: DigestKeyResult[];
+  limitations: DigestLimitation[];
+  prerequisites: DigestPrerequisite[];
+  follow_up_questions: DigestFollowUpQuestion[];
+  generated_at: string;
+  cached: boolean;
+}
+
+export interface PaperDigestCacheResponse {
+  cached: boolean;
+  digest: PaperDigest | null;
 }
 
 export interface PaperTranslation {

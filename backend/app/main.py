@@ -33,6 +33,9 @@ from app.schemas import (
     LibraryResponseOut,
     PaperAskOut,
     PaperAskRequest,
+    PaperDigestCacheOut,
+    PaperDigestOut,
+    PaperDigestRequest,
     PaperNeighborsOut,
     PaperOut,
     PaperPageTextOut,
@@ -64,6 +67,10 @@ from app.services.ai_service import (
     generate_paper_summary,
     get_cached_paper_summary,
     translate_paper_content,
+)
+from app.services.digest_service import (
+    generate_paper_digest,
+    get_cached_paper_digest,
 )
 from app.services.auth_service import (
     SESSION_COOKIE_NAME,
@@ -679,6 +686,45 @@ def create_app(
         req = payload or PaperSummaryRequest()
         try:
             return await generate_paper_summary(
+                db=db,
+                settings=cfg,
+                llm_client=llm,
+                paper_id=paper_id,
+                refresh=req.refresh,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LLMNotConfiguredError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LLMServiceError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/papers/{paper_id}/digest", response_model=PaperDigestCacheOut)
+    def get_paper_digest(
+        paper_id: str,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        try:
+            return get_cached_paper_digest(
+                db=db,
+                settings=cfg,
+                paper_id=paper_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/papers/{paper_id}/digest", response_model=PaperDigestOut)
+    async def post_paper_digest(
+        paper_id: str,
+        payload: PaperDigestRequest | None = None,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        llm: LLMClient = Depends(get_llm_client),
+    ) -> dict[str, Any]:
+        req = payload or PaperDigestRequest()
+        try:
+            return await generate_paper_digest(
                 db=db,
                 settings=cfg,
                 llm_client=llm,

@@ -9,6 +9,8 @@ import type {
   LibraryResponse,
   Paper,
   PaperAskResponse,
+  PaperDigest,
+  PaperDigestCacheResponse,
   PaperNeighborsResponse,
   PaperSummaryCacheResponse,
   PaperSummaryCard,
@@ -365,6 +367,28 @@ export async function generatePaperSummary(
 ): Promise<PaperSummaryCard> {
   return requestJson<PaperSummaryCard>(
     `/api/papers/${encodeURIComponent(paperId)}/summary`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh }),
+    },
+  );
+}
+
+export async function getCachedPaperDigest(
+  paperId: string,
+): Promise<PaperDigestCacheResponse> {
+  return requestJson<PaperDigestCacheResponse>(
+    `/api/papers/${encodeURIComponent(paperId)}/digest`,
+  );
+}
+
+export async function generatePaperDigest(
+  paperId: string,
+  refresh = false,
+): Promise<PaperDigest> {
+  return requestJson<PaperDigest>(
+    `/api/papers/${encodeURIComponent(paperId)}/digest`,
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },

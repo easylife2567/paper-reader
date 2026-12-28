@@ -394,6 +394,66 @@ class PaperSummaryCacheOut(BaseModel):
     summary: PaperSummaryOut | None = None
 
 
+DigestSource = Literal["full_text", "abstract_only"]
+
+
+class DigestTextBlockOut(BaseModel):
+    text: str = ""
+    pages: list[int] = Field(default_factory=list)
+
+
+class DigestMethodStepOut(BaseModel):
+    title: str = ""
+    detail: str = ""
+    pages: list[int] = Field(default_factory=list)
+
+
+class DigestKeyResultOut(BaseModel):
+    finding: str = ""
+    evidence: str = ""
+    pages: list[int] = Field(default_factory=list)
+
+
+class DigestLimitationOut(BaseModel):
+    point: str = ""
+    pages: list[int] = Field(default_factory=list)
+
+
+class DigestPrerequisiteOut(BaseModel):
+    concept: str = ""
+    why: str = ""
+    pages: list[int] = Field(default_factory=list)
+
+
+class DigestFollowUpQuestionOut(BaseModel):
+    question: str = ""
+    direction: QuestionDirection = "both"
+
+
+class PaperDigestRequest(BaseModel):
+    refresh: bool = False
+
+
+class PaperDigestOut(BaseModel):
+    paper_id: str
+    source: DigestSource
+    one_liner: str = ""
+    problem: DigestTextBlockOut = Field(default_factory=DigestTextBlockOut)
+    intuition: DigestTextBlockOut = Field(default_factory=DigestTextBlockOut)
+    method_steps: list[DigestMethodStepOut] = Field(default_factory=list)
+    key_results: list[DigestKeyResultOut] = Field(default_factory=list)
+    limitations: list[DigestLimitationOut] = Field(default_factory=list)
+    prerequisites: list[DigestPrerequisiteOut] = Field(default_factory=list)
+    follow_up_questions: list[DigestFollowUpQuestionOut] = Field(default_factory=list)
+    generated_at: str
+    cached: bool = False
+
+
+class PaperDigestCacheOut(BaseModel):
+    cached: bool = False
+    digest: PaperDigestOut | None = None
+
+
 class PaperTranslateRequest(BaseModel):
     text: str | None = Field(default=None, max_length=12000)
     page: int | None = Field(default=None, ge=1)

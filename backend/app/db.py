@@ -1,0 +1,288 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+SCHEMA_SQL = """
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+
+CREATE TABLE IF NOT EXISTS papers (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    authors TEXT NOT NULL DEFAULT '[]',
+    year INTEGER,
+    venue TEXT,
+    venue_tier REAL NOT NULL DEFAULT 0.0,
+    abstract TEXT,
+    arxiv_id TEXT,
+    doi TEXT,
+    openalex_id TEXT,
+    pdf_path TEXT,
+    citation_count INTEGER NOT NULL DEFAULT 0,
+    role_tag TEXT,
+    is_seed INTEGER NOT NULL DEFAULT 0 CHECK (is_seed IN (0, 1)),
+    created_at TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_papers_arxiv_id
+    ON papers(arxiv_id) WHERE arxiv_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_papers_doi
+    ON papers(doi) WHERE doi IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_papers_openalex_id
+    ON papers(openalex_id) WHERE openalex_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS topics (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    goal TEXT,
+    anchor_paper_id TEXT REFERENCES papers(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS citation_edges (
+    source_paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    target_paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    relation_type TEXT NOT NULL CHECK (
+        relation_type IN (
+            'backward_prereq',
+            'forward_advance',
+            'survey',
+            'question_branch',
+            'co_citation'
+        )
+    ),
+    reason TEXT,
+    PRIMARY KEY (source_paper_id, target_paper_id, relation_type),
+    CHECK (source_paper_id != target_paper_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_citation_edges_source
+    ON citation_edges(source_paper_id, relation_type);
+CREATE INDEX IF NOT EXISTS idx_citation_edges_target
+    ON citation_edges(target_paper_id, relation_type);
+
+CREATE TABLE IF NOT EXISTS reading_states (
+    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    status TEXT NOT NULL DEFAULT 'to_read' CHECK (
+        status IN ('to_read', 'reading', 'skimmed', 'mastered', 'deferred')
+    ),
+    mastery REAL,
+    useful INTEGER CHECK (useful IS NULL OR useful IN (0, 1)),
+    last_page INTEGER NOT NULL DEFAULT 1 CHECK (last_page >= 1),
+    notes TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (topic_id, paper_id)
+);
+
+CREATE TABLE IF NOT EXISTS research_questions (
+    id TEXT PRIMARY KEY,
+    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    anchor_paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    text TEXT NOT NULL,
+    quote_snippet TEXT,
+    direction TEXT CHECK (direction IS NULL OR direction IN ('backward', 'forward', 'both')),
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'answered', 'dismissed')),
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS recommendation_logs (
+    id TEXT PRIMARY KEY,
+    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    anchor_paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    question_id TEXT REFERENCES research_questions(id) ON DELETE SET NULL,
+    candidate_paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    direction TEXT NOT NULL,
+    score_breakdown TEXT NOT NULL DEFAULT '{}',
+    reason TEXT,
+    action TEXT,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def new_id(prefix: str) -> str:
+    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+
+
+class Database:
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+
+    def init(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connection() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    @contextmanager
+    def connection(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+
+def serialize_paper_row(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    raw_authors = data.get("authors")
+    if isinstance(raw_authors, str):
+        try:
+            data["authors"] = json.loads(raw_authors)
+        except json.JSONDecodeError:
+            data["authors"] = []
+    data["is_seed"] = bool(data.get("is_seed", 0))
+    return data
+
+
+def find_existing_paper(
+    conn: sqlite3.Connection,
+    *,
+    openalex_id: str | None = None,
+    doi: str | None = None,
+    arxiv_id: str | None = None,
+) -> sqlite3.Row | None:
+    if openalex_id:
+        row = conn.execute("SELECT * FROM papers WHERE openalex_id = ?", (openalex_id,)).fetchone()
+        if row:
+            return row
+    if doi:
+        row = conn.execute("SELECT * FROM papers WHERE lower(doi) = lower(?)", (doi,)).fetchone()
+        if row:
+            return row
+    if arxiv_id:
+        row = conn.execute("SELECT * FROM papers WHERE lower(arxiv_id) = lower(?)", (arxiv_id,)).fetchone()
+        if row:
+            return row
+    return None
+
+
+def upsert_paper(conn: sqlite3.Connection, paper_data: dict[str, Any]) -> dict[str, Any]:
+    existing = find_existing_paper(
+        conn,
+        openalex_id=paper_data.get("openalex_id"),
+        doi=paper_data.get("doi"),
+        arxiv_id=paper_data.get("arxiv_id"),
+    )
+    authors_json = json.dumps(paper_data.get("authors") or [], ensure_ascii=False)
+
+    if existing:
+        existing_dict = serialize_paper_row(existing)
+        merged_authors = paper_data.get("authors") or existing_dict["authors"]
+        is_seed = 1 if (existing_dict["is_seed"] or paper_data.get("is_seed")) else 0
+        citation_count = max(
+            int(existing_dict.get("citation_count") or 0),
+            int(paper_data.get("citation_count") or 0),
+        )
+        venue_tier = (
+            float(paper_data["venue_tier"])
+            if paper_data.get("venue_tier") is not None and float(paper_data["venue_tier"]) > 0
+            else float(existing_dict.get("venue_tier") or 0.0)
+        )
+        conn.execute(
+            """
+            UPDATE papers
+            SET title = ?,
+                authors = ?,
+                year = ?,
+                venue = ?,
+                venue_tier = ?,
+                abstract = ?,
+                arxiv_id = ?,
+                doi = ?,
+                openalex_id = ?,
+                pdf_path = ?,
+                citation_count = ?,
+                role_tag = ?,
+                is_seed = ?
+            WHERE id = ?
+            """,
+            (
+                paper_data.get("title") or existing_dict["title"],
+                json.dumps(merged_authors, ensure_ascii=False),
+                paper_data.get("year") if paper_data.get("year") is not None else existing_dict["year"],
+                paper_data.get("venue") or existing_dict["venue"],
+                venue_tier,
+                paper_data.get("abstract") or existing_dict["abstract"],
+                paper_data.get("arxiv_id") or existing_dict["arxiv_id"],
+                paper_data.get("doi") or existing_dict["doi"],
+                paper_data.get("openalex_id") or existing_dict["openalex_id"],
+                paper_data.get("pdf_path") or existing_dict["pdf_path"],
+                citation_count,
+                paper_data.get("role_tag") or existing_dict["role_tag"],
+                is_seed,
+                existing_dict["id"],
+            ),
+        )
+        row = conn.execute("SELECT * FROM papers WHERE id = ?", (existing_dict["id"],)).fetchone()
+        assert row is not None
+        return serialize_paper_row(row)
+
+    paper_id = paper_data.get("id") or new_id("pap")
+    created_at = paper_data.get("created_at") or utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO papers (
+            id, title, authors, year, venue, venue_tier, abstract,
+            arxiv_id, doi, openalex_id, pdf_path, citation_count,
+            role_tag, is_seed, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            paper_id,
+            paper_data["title"],
+            authors_json,
+            paper_data.get("year"),
+            paper_data.get("venue"),
+            float(paper_data.get("venue_tier") or 0.0),
+            paper_data.get("abstract"),
+            paper_data.get("arxiv_id"),
+            paper_data.get("doi"),
+            paper_data.get("openalex_id"),
+            paper_data.get("pdf_path"),
+            int(paper_data.get("citation_count") or 0),
+            paper_data.get("role_tag"),
+            1 if paper_data.get("is_seed") else 0,
+            created_at,
+        ),
+    )
+    row = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+    assert row is not None
+    return serialize_paper_row(row)
+
+
+def upsert_citation_edge(
+    conn: sqlite3.Connection,
+    *,
+    source_paper_id: str,
+    target_paper_id: str,
+    relation_type: str,
+    reason: str | None = None,
+) -> None:
+    if source_paper_id == target_paper_id:
+        return
+    conn.execute(
+        """
+        INSERT INTO citation_edges (source_paper_id, target_paper_id, relation_type, reason)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(source_paper_id, target_paper_id, relation_type)
+        DO UPDATE SET reason = COALESCE(excluded.reason, citation_edges.reason)
+        """,
+        (source_paper_id, target_paper_id, relation_type, reason),
+    )

@@ -1,0 +1,332 @@
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+
+from app.clients.academic import AcademicAPIError, AcademicClient
+from app.config import Settings, get_settings
+from app.db import Database, new_id, serialize_paper_row, utc_now_iso
+from app.schemas import (
+    CitationStats,
+    PaperOut,
+    ReadingStateOut,
+    ReadingStateUpdate,
+    SeedImportResponse,
+    TopicCreate,
+    TopicDetailOut,
+    TopicPaperOut,
+    TopicSummary,
+    VenueSettingsResponse,
+)
+from app.services.seed_service import import_seed_paper
+from app.venues import load_venue_config
+
+
+def _serialize_paper_out(row_dict: dict[str, Any]) -> dict[str, Any]:
+    pdf_path = row_dict.get("pdf_path")
+    return {
+        **row_dict,
+        "has_pdf": bool(pdf_path and Path(pdf_path).exists()),
+    }
+
+
+def _serialize_reading_state(row: Any) -> dict[str, Any]:
+    data = dict(row)
+    if data.get("useful") is not None:
+        data["useful"] = bool(data["useful"])
+    return data
+
+
+def create_app(
+    *,
+    settings: Settings | None = None,
+    academic_client: AcademicClient | None = None,
+) -> FastAPI:
+    app_settings = settings or get_settings()
+    database = Database(app_settings.db_path)
+    client = academic_client or AcademicClient(
+        timeout=app_settings.http_timeout_seconds,
+        mailto=app_settings.openalex_mailto,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        database.init()
+        app_settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+        yield
+
+    app = FastAPI(title="PaperReader API", version="0.1.0", lifespan=lifespan)
+    app.state.settings = app_settings
+    app.state.db = database
+    app.state.academic_client = client
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    def get_db() -> Database:
+        return app.state.db
+
+    def get_app_settings() -> Settings:
+        return app.state.settings
+
+    def get_client() -> AcademicClient:
+        return app.state.academic_client
+
+    @app.get("/api/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok", "service": "paperreader"}
+
+    @app.get("/api/settings/venues", response_model=VenueSettingsResponse)
+    def get_venue_settings(cfg: Settings = Depends(get_app_settings)) -> dict[str, Any]:
+        return load_venue_config(cfg.venue_config_path)
+
+    @app.get("/api/topics", response_model=list[TopicSummary])
+    def list_topics(db: Database = Depends(get_db)) -> list[dict[str, Any]]:
+        with db.connection() as conn:
+            rows = conn.execute("SELECT * FROM topics ORDER BY created_at DESC").fetchall()
+        return [dict(row) for row in rows]
+
+    @app.post("/api/topics", response_model=TopicSummary, status_code=201)
+    def create_topic(payload: TopicCreate, db: Database = Depends(get_db)) -> dict[str, Any]:
+        topic_id = new_id("top")
+        created_at = utc_now_iso()
+        goal = payload.goal.strip() if payload.goal and payload.goal.strip() else None
+        with db.connection() as conn:
+            conn.execute(
+                "INSERT INTO topics (id, name, goal, anchor_paper_id, created_at) VALUES (?, ?, ?, NULL, ?)",
+                (topic_id, payload.name.strip(), goal, created_at),
+            )
+            row = conn.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
+        assert row is not None
+        return dict(row)
+
+    @app.get("/api/topics/{topic_id}", response_model=TopicDetailOut)
+    def get_topic_detail(topic_id: str, db: Database = Depends(get_db)) -> dict[str, Any]:
+        with db.connection() as conn:
+            topic_row = conn.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
+            if topic_row is None:
+                raise HTTPException(status_code=404, detail="Topic not found")
+
+            topic = dict(topic_row)
+            anchor_id = topic.get("anchor_paper_id")
+            anchor_paper: dict[str, Any] | None = None
+            papers: list[dict[str, Any]] = []
+            backward_count = 0
+            forward_count = 0
+
+            reading_rows = conn.execute(
+                "SELECT * FROM reading_states WHERE topic_id = ?",
+                (topic_id,),
+            ).fetchall()
+            reading_map = {row["paper_id"]: _serialize_reading_state(row) for row in reading_rows}
+
+            if anchor_id:
+                anchor_row = conn.execute("SELECT * FROM papers WHERE id = ?", (anchor_id,)).fetchone()
+                if anchor_row:
+                    anchor_paper = _serialize_paper_out(serialize_paper_row(anchor_row))
+                    papers.append(
+                        {
+                            **anchor_paper,
+                            "relation_type": "seed",
+                            "reason": "当前锚点论文",
+                            "reading_state": reading_map.get(anchor_id),
+                        }
+                    )
+
+                edge_rows = conn.execute(
+                    """
+                    SELECT e.relation_type, e.reason, p.*
+                    FROM citation_edges e
+                    JOIN papers p ON p.id = e.target_paper_id
+                    WHERE e.source_paper_id = ?
+                    ORDER BY p.citation_count DESC, COALESCE(p.year, 0) DESC
+                    """,
+                    (anchor_id,),
+                ).fetchall()
+
+                seen_ids = {anchor_id}
+                for row in edge_rows:
+                    rel = row["relation_type"]
+                    if rel in ("backward_prereq", "survey"):
+                        backward_count += 1
+                    elif rel == "forward_advance":
+                        forward_count += 1
+
+                    paper_dict = _serialize_paper_out(serialize_paper_row(row))
+                    if paper_dict["id"] not in seen_ids:
+                        seen_ids.add(paper_dict["id"])
+                        papers.append(
+                            {
+                                **paper_dict,
+                                "relation_type": rel,
+                                "reason": row["reason"],
+                                "reading_state": reading_map.get(paper_dict["id"]),
+                            }
+                        )
+
+        return {
+            "topic": topic,
+            "anchor_paper": anchor_paper,
+            "citation_stats": CitationStats(
+                backward_count=backward_count,
+                forward_count=forward_count,
+                total_papers=len(papers),
+            ).model_dump(),
+            "papers": papers,
+        }
+
+    @app.post("/api/topics/{topic_id}/seed", response_model=SeedImportResponse)
+    async def import_topic_seed(
+        topic_id: str,
+        request: Request,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        academic: AcademicClient = Depends(get_client),
+    ) -> dict[str, Any]:
+        content_type = (request.headers.get("content-type") or "").lower()
+        identifier: str | None = None
+        goal: str | None = None
+        pdf_bytes: bytes | None = None
+        pdf_filename: str | None = None
+
+        if content_type.startswith("application/json"):
+            try:
+                body = await request.json()
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=400, detail="JSON payload must be an object")
+            identifier = body.get("identifier")
+            goal = body.get("goal")
+        elif content_type.startswith("multipart/form-data") or content_type.startswith(
+            "application/x-www-form-urlencoded"
+        ):
+            form = await request.form()
+            raw_identifier = form.get("identifier")
+            raw_goal = form.get("goal")
+            identifier = str(raw_identifier) if raw_identifier is not None else None
+            goal = str(raw_goal) if raw_goal is not None else None
+            upload = form.get("file")
+            if upload is not None and hasattr(upload, "read"):
+                pdf_bytes = await upload.read()
+                pdf_filename = getattr(upload, "filename", None)
+                if not pdf_bytes:
+                    pdf_bytes = None
+        else:
+            raise HTTPException(
+                status_code=415,
+                detail="Unsupported content type; expected application/json or multipart/form-data",
+            )
+
+        try:
+            return await import_seed_paper(
+                db=db,
+                settings=cfg,
+                academic_client=academic,
+                topic_id=topic_id,
+                identifier=identifier,
+                goal=goal,
+                pdf_bytes=pdf_bytes,
+                pdf_filename=pdf_filename,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except AcademicAPIError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/papers/{paper_id}", response_model=PaperOut)
+    def get_paper(paper_id: str, db: Database = Depends(get_db)) -> dict[str, Any]:
+        with db.connection() as conn:
+            row = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Paper not found")
+        return _serialize_paper_out(serialize_paper_row(row))
+
+    @app.get("/api/papers/{paper_id}/pdf")
+    def get_paper_pdf(paper_id: str, db: Database = Depends(get_db)) -> FileResponse:
+        with db.connection() as conn:
+            row = conn.execute("SELECT title, pdf_path FROM papers WHERE id = ?", (paper_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Paper not found")
+        pdf_path = row["pdf_path"]
+        if not pdf_path or not Path(pdf_path).is_file():
+            raise HTTPException(status_code=404, detail="PDF file not available for this paper")
+        return FileResponse(
+            path=pdf_path,
+            media_type="application/pdf",
+            filename=f"{paper_id}.pdf",
+        )
+
+    @app.put("/api/topics/{topic_id}/papers/{paper_id}/state", response_model=ReadingStateOut)
+    def update_reading_state(
+        topic_id: str,
+        paper_id: str,
+        payload: ReadingStateUpdate,
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        with db.connection() as conn:
+            topic = conn.execute("SELECT id FROM topics WHERE id = ?", (topic_id,)).fetchone()
+            if topic is None:
+                raise HTTPException(status_code=404, detail="Topic not found")
+            paper = conn.execute("SELECT id FROM papers WHERE id = ?", (paper_id,)).fetchone()
+            if paper is None:
+                raise HTTPException(status_code=404, detail="Paper not found")
+
+            existing = conn.execute(
+                "SELECT * FROM reading_states WHERE topic_id = ? AND paper_id = ?",
+                (topic_id, paper_id),
+            ).fetchone()
+            existing_dict = dict(existing) if existing else {}
+
+            status = payload.status if payload.status is not None else existing_dict.get("status", "to_read")
+            mastery = payload.mastery if payload.mastery is not None else existing_dict.get("mastery")
+            if payload.useful is not None:
+                useful_db: int | None = 1 if payload.useful else 0
+            else:
+                useful_db = existing_dict.get("useful")
+            last_page = (
+                payload.last_page
+                if payload.last_page is not None
+                else int(existing_dict.get("last_page") or 1)
+            )
+            notes = payload.notes if payload.notes is not None else existing_dict.get("notes")
+            updated_at = utc_now_iso()
+
+            conn.execute(
+                """
+                INSERT INTO reading_states (
+                    topic_id, paper_id, status, mastery, useful, last_page, notes, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(topic_id, paper_id) DO UPDATE SET
+                    status = excluded.status,
+                    mastery = excluded.mastery,
+                    useful = excluded.useful,
+                    last_page = excluded.last_page,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at
+                """,
+                (topic_id, paper_id, status, mastery, useful_db, last_page, notes, updated_at),
+            )
+            row = conn.execute(
+                "SELECT * FROM reading_states WHERE topic_id = ? AND paper_id = ?",
+                (topic_id, paper_id),
+            ).fetchone()
+        assert row is not None
+        return _serialize_reading_state(row)
+
+    return app
+
+
+app = create_app()

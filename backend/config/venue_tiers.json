@@ -1,0 +1,408 @@
+{
+  "version": "1.0",
+  "default_tier": 0.2,
+  "tiers": {
+    "S": 1.0,
+    "A": 0.85,
+    "B": 0.65,
+    "preprint": 0.4
+  },
+  "venues": [
+    {
+      "canonical": "Nature",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": ["nature"]
+    },
+    {
+      "canonical": "Science",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": ["science"]
+    },
+    {
+      "canonical": "Cell",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": ["cell"]
+    },
+    {
+      "canonical": "NeurIPS",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "neurips",
+        "nips",
+        "advances in neural information processing systems",
+        "neural information processing systems"
+      ]
+    },
+    {
+      "canonical": "ICML",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "icml",
+        "international conference on machine learning"
+      ]
+    },
+    {
+      "canonical": "ICLR",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "iclr",
+        "international conference on learning representations"
+      ]
+    },
+    {
+      "canonical": "ACL",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "acl",
+        "annual meeting of the association for computational linguistics",
+        "association for computational linguistics"
+      ]
+    },
+    {
+      "canonical": "CVPR",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "cvpr",
+        "computer vision and pattern recognition",
+        "ieee cvf conference on computer vision and pattern recognition",
+        "ieee conference on computer vision and pattern recognition"
+      ]
+    },
+    {
+      "canonical": "OSDI",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "osdi",
+        "usenix symposium on operating systems design and implementation",
+        "operating systems design and implementation"
+      ]
+    },
+    {
+      "canonical": "SOSP",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "sosp",
+        "acm symposium on operating systems principles",
+        "symposium on operating systems principles"
+      ]
+    },
+    {
+      "canonical": "SIGMOD",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "sigmod",
+        "acm sigmod international conference on management of data",
+        "international conference on management of data",
+        "proceedings of the acm on management of data"
+      ]
+    },
+    {
+      "canonical": "VLDB",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "vldb",
+        "pvldb",
+        "proceedings of the vldb endowment",
+        "international conference on very large data bases",
+        "very large data bases"
+      ]
+    },
+    {
+      "canonical": "JMLR",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "jmlr",
+        "journal of machine learning research"
+      ]
+    },
+    {
+      "canonical": "TPAMI",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "tpami",
+        "ieee transactions on pattern analysis and machine intelligence"
+      ]
+    },
+    {
+      "canonical": "EMNLP",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "emnlp",
+        "conference on empirical methods in natural language processing",
+        "empirical methods in natural language processing"
+      ]
+    },
+    {
+      "canonical": "NAACL",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "naacl",
+        "naacl hlt",
+        "north american chapter of the association for computational linguistics"
+      ]
+    },
+    {
+      "canonical": "ICCV",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "iccv",
+        "ieee cvf international conference on computer vision",
+        "international conference on computer vision"
+      ]
+    },
+    {
+      "canonical": "ECCV",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "eccv",
+        "european conference on computer vision"
+      ]
+    },
+    {
+      "canonical": "KDD",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "kdd",
+        "sigkdd",
+        "acm sigkdd conference on knowledge discovery and data mining",
+        "knowledge discovery and data mining"
+      ]
+    },
+    {
+      "canonical": "WWW",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "www",
+        "the web conference",
+        "acm web conference",
+        "international conference on world wide web"
+      ]
+    },
+    {
+      "canonical": "SIGIR",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "sigir",
+        "acm sigir conference on research and development in information retrieval",
+        "research and development in information retrieval"
+      ]
+    },
+    {
+      "canonical": "AAAI",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "aaai",
+        "aaai conference on artificial intelligence"
+      ]
+    },
+    {
+      "canonical": "IJCAI",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "ijcai",
+        "international joint conference on artificial intelligence"
+      ]
+    },
+    {
+      "canonical": "NSDI",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "nsdi",
+        "usenix symposium on networked systems design and implementation",
+        "networked systems design and implementation"
+      ]
+    },
+    {
+      "canonical": "EuroSys",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "eurosys",
+        "european conference on computer systems"
+      ]
+    },
+    {
+      "canonical": "ASPLOS",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "asplos",
+        "architectural support for programming languages and operating systems"
+      ]
+    },
+    {
+      "canonical": "TACL",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "tacl",
+        "transactions of the association for computational linguistics"
+      ]
+    },
+    {
+      "canonical": "Nature Machine Intelligence",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": ["nature machine intelligence"]
+    },
+    {
+      "canonical": "Nature Communications",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": ["nature communications"]
+    },
+    {
+      "canonical": "Nature Methods",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": ["nature methods"]
+    },
+    {
+      "canonical": "Science Advances",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": ["science advances"]
+    },
+    {
+      "canonical": "PNAS",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "pnas",
+        "proceedings of the national academy of sciences"
+      ]
+    },
+    {
+      "canonical": "Findings of ACL",
+      "tier": "B",
+      "score": 0.65,
+      "aliases": [
+        "findings of acl",
+        "findings of the association for computational linguistics acl"
+      ]
+    },
+    {
+      "canonical": "Findings of EMNLP",
+      "tier": "B",
+      "score": 0.65,
+      "aliases": [
+        "findings of emnlp",
+        "findings of the association for computational linguistics emnlp"
+      ]
+    },
+    {
+      "canonical": "COLING",
+      "tier": "B",
+      "score": 0.65,
+      "aliases": [
+        "coling",
+        "international conference on computational linguistics"
+      ]
+    },
+    {
+      "canonical": "AISTATS",
+      "tier": "B",
+      "score": 0.65,
+      "aliases": [
+        "aistats",
+        "international conference on artificial intelligence and statistics"
+      ]
+    },
+    {
+      "canonical": "UAI",
+      "tier": "B",
+      "score": 0.65,
+      "aliases": [
+        "uai",
+        "conference on uncertainty in artificial intelligence"
+      ]
+    },
+    {
+      "canonical": "TMLR",
+      "tier": "B",
+      "score": 0.65,
+      "aliases": [
+        "tmlr",
+        "transactions on machine learning research"
+      ]
+    },
+    {
+      "canonical": "CIKM",
+      "tier": "B",
+      "score": 0.65,
+      "aliases": [
+        "cikm",
+        "acm international conference on information and knowledge management"
+      ]
+    },
+    {
+      "canonical": "WSDM",
+      "tier": "B",
+      "score": 0.65,
+      "aliases": [
+        "wsdm",
+        "acm international conference on web search and data mining"
+      ]
+    },
+    {
+      "canonical": "RecSys",
+      "tier": "B",
+      "score": 0.65,
+      "aliases": [
+        "recsys",
+        "acm conference on recommender systems"
+      ]
+    },
+    {
+      "canonical": "ICDE",
+      "tier": "B",
+      "score": 0.65,
+      "aliases": [
+        "icde",
+        "ieee international conference on data engineering"
+      ]
+    },
+    {
+      "canonical": "arXiv",
+      "tier": "preprint",
+      "score": 0.4,
+      "aliases": ["arxiv", "arxiv preprint", "corr"]
+    },
+    {
+      "canonical": "bioRxiv",
+      "tier": "preprint",
+      "score": 0.4,
+      "aliases": ["biorxiv"]
+    },
+    {
+      "canonical": "medRxiv",
+      "tier": "preprint",
+      "score": 0.4,
+      "aliases": ["medrxiv"]
+    }
+  ]
+}

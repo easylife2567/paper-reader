@@ -42,6 +42,7 @@ function makeIdleStatus(mode: BilingualExportMode): BilingualExportStatus {
     mode,
     cached: false,
     error: null,
+    warning: null,
     download_url: null,
     updated_at: null,
   };
@@ -316,23 +317,30 @@ export function TranslateTab({
         )}
 
         {!exportChecking && exportStatus.status === "completed" && (
-          <div className="flex items-center justify-between gap-3">
-            <button
-              type="button"
-              disabled={downloading}
-              onClick={handleDownload}
-              className="flex-1 py-2 px-3 rounded border border-[#1B1A18] bg-[#1B1A18] hover:bg-[#33312E] text-[12.5px] text-[#FAF9F6] disabled:opacity-50 transition-colors"
-            >
-              {downloading ? "正在下载…" : "下载双语 PDF"}
-            </button>
-            <button
-              type="button"
-              disabled={!hasPdf || exportSubmitting}
-              onClick={() => handleStartExport(true)}
-              className="shrink-0 text-[12px] text-[#8C877E] hover:text-[#1B1A18] underline underline-offset-4 decoration-[#D5D0C6] disabled:opacity-45 transition-colors"
-            >
-              重新生成
-            </button>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-3">
+              <button
+                type="button"
+                disabled={downloading}
+                onClick={handleDownload}
+                className="flex-1 py-2 px-3 rounded border border-[#1B1A18] bg-[#1B1A18] hover:bg-[#33312E] text-[12.5px] text-[#FAF9F6] disabled:opacity-50 transition-colors"
+              >
+                {downloading ? "正在下载…" : "下载双语 PDF"}
+              </button>
+              <button
+                type="button"
+                disabled={!hasPdf || exportSubmitting}
+                onClick={() => handleStartExport(true)}
+                className="shrink-0 text-[12px] text-[#8C877E] hover:text-[#1B1A18] underline underline-offset-4 decoration-[#D5D0C6] disabled:opacity-45 transition-colors"
+              >
+                重新生成
+              </button>
+            </div>
+            {exportStatus.warning && (
+              <p className="text-[11.5px] leading-[1.5] text-[#8C877E]">
+                {exportStatus.warning}
+              </p>
+            )}
           </div>
         )}
 
@@ -341,7 +349,7 @@ export function TranslateTab({
             <button
               type="button"
               disabled={!hasPdf || exportSubmitting}
-              onClick={() => handleStartExport(true)}
+              onClick={() => handleStartExport(false)}
               className="py-1.5 px-3 rounded border border-[#D8D3C9] bg-[#F5F3EE] hover:bg-[#EFECE4] text-[12px] text-[#1B1A18] disabled:opacity-45 transition-colors"
             >
               重试

@@ -296,6 +296,7 @@ export interface BilingualExportStatus {
   mode: BilingualExportMode;
   cached: boolean;
   error: string | null;
+  warning?: string | null;
   download_url: string | null;
   updated_at: string | null;
 }

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -14,6 +16,8 @@ import pymupdf
 from app.config import Settings
 from app.db import Database, new_id, serialize_paper_row, utc_now_iso
 from app.llm import LLMClient, LLMNotConfiguredError, LLMServiceError
+
+logger = logging.getLogger(__name__)
 
 ExportMode = Literal["side_by_side", "translated_only"]
 ExportStatus = Literal["idle", "queued", "running", "completed", "failed"]
@@ -111,8 +115,14 @@ _CJK_FONT_CANDIDATES: tuple[str, ...] = (
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
 )
 
-_BATCH_MAX_ITEMS = 12
-_BATCH_MAX_CHARS = 3000
+_BATCH_MAX_ITEMS = 10
+_BATCH_MAX_CHARS = 2400
+_SINGLE_MIN_MAX_TOKENS = 2048
+_BATCH_MIN_MAX_TOKENS = 4096
+_MAX_OUTPUT_TOKENS_CAP = 8192
+_LLM_MAX_RETRIES = 2
+_BATCH_MAX_RETRIES = 1
+_RETRY_BASE_DELAY_SECONDS = 0.5
 
 
 @dataclass(frozen=True)
@@ -129,6 +139,59 @@ def export_pdf_path(exports_dir: Path, paper_id: str, mode: ExportMode) -> Path:
 
 def export_meta_path(cache_dir: Path, paper_id: str, mode: ExportMode) -> Path:
     return cache_dir / f"export_{paper_id}_{mode}.json"
+
+
+def export_tx_cache_path(cache_dir: Path, paper_id: str) -> Path:
+    return cache_dir / f"export_tx_{paper_id}.json"
+
+
+def _translation_cache_key(model: str, text: str) -> str:
+    digest = hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+    return f"{model.strip()}:{digest}"
+
+
+def _load_tx_cache(cache_file: Path) -> dict[str, str]:
+    if not cache_file.is_file():
+        return {}
+    try:
+        raw = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        k: v.strip()
+        for k, v in entries.items()
+        if isinstance(k, str) and isinstance(v, str) and v.strip()
+    }
+
+
+def _save_tx_cache_atomic(
+    cache_file: Path,
+    paper_id: str,
+    entries: dict[str, str],
+) -> None:
+    clean_entries = {
+        k: v.strip()
+        for k, v in entries.items()
+        if isinstance(k, str) and isinstance(v, str) and v.strip()
+    }
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "paper_id": paper_id,
+        "entries": clean_entries,
+        "updated_at": utc_now_iso(),
+    }
+    tmp_path = cache_file.with_suffix(".json.tmp")
+    tmp_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(tmp_path, cache_file)
 
 
 def export_download_url(paper_id: str, mode: ExportMode) -> str:
@@ -495,6 +558,51 @@ def _extract_json_array(raw_text: str) -> list[str] | None:
     return None
 
 
+def _is_fatal_llm_error(exc: LLMServiceError) -> bool:
+    """Errors that indicate invalid config/credentials and should abort the job immediately."""
+    return exc.code in ("auth_error", "client_error")
+
+
+async def _call_llm_with_retry(
+    llm_client: LLMClient,
+    *,
+    messages: list[dict[str, str]],
+    temperature: float,
+    max_tokens: int,
+    max_retries: int = _LLM_MAX_RETRIES,
+) -> str:
+    current_max_tokens = max_tokens
+    for attempt in range(max_retries + 1):
+        try:
+            return (
+                await llm_client.chat_completion(
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=current_max_tokens,
+                )
+            ).strip()
+        except LLMServiceError as exc:
+            if not exc.retryable or attempt >= max_retries:
+                raise
+            if exc.code == "length_truncated":
+                current_max_tokens = min(
+                    _MAX_OUTPUT_TOKENS_CAP,
+                    max(current_max_tokens * 2, _BATCH_MIN_MAX_TOKENS),
+                )
+            delay = _RETRY_BASE_DELAY_SECONDS * (2**attempt)
+            logger.warning(
+                "LLM translation call failed on attempt %d/%d (code=%s): %s; retrying in %.2fs",
+                attempt + 1,
+                max_retries + 1,
+                exc.code,
+                exc,
+                delay,
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+    raise LLMServiceError("模型返回了空内容，请稍后重试", code="empty_response", retryable=True)
+
+
 async def _translate_single_segment(
     llm_client: LLMClient,
     text: str,
@@ -514,33 +622,59 @@ async def _translate_single_segment(
             "content": f"论文标题：{paper_title}\n\n待翻译文本：\n{text}",
         },
     ]
-    return (
-        await llm_client.chat_completion(
-            messages=messages,
-            temperature=0.1,
-            max_tokens=1500,
+    max_tokens = min(
+        _MAX_OUTPUT_TOKENS_CAP,
+        max(_SINGLE_MIN_MAX_TOKENS, len(text) * 2),
+    )
+    return await _call_llm_with_retry(
+        llm_client,
+        messages=messages,
+        temperature=0.1,
+        max_tokens=max_tokens,
+        max_retries=_LLM_MAX_RETRIES,
+    )
+
+
+async def _translate_single_with_fallback(
+    llm_client: LLMClient,
+    text: str,
+    paper_title: str,
+) -> tuple[str, bool]:
+    """Translate a single segment; on non-fatal failure after retries, fall back to original text."""
+    try:
+        translated = await _translate_single_segment(llm_client, text, paper_title)
+        if translated.strip():
+            return translated.strip(), False
+        logger.warning("Single-segment translation returned empty string; keeping original text.")
+        return "", True
+    except LLMServiceError as exc:
+        if _is_fatal_llm_error(exc):
+            raise
+        logger.warning(
+            "Single-segment translation failed after retries (code=%s, finish_reason=%s): %s; "
+            "keeping original text.",
+            exc.code,
+            exc.finish_reason,
+            exc,
         )
-    ).strip()
+        return "", True
 
 
-async def translate_segments_with_llm(
+async def translate_segments_with_llm_detailed(
     llm_client: LLMClient,
     segments: list[str],
     paper_title: str,
-) -> list[str]:
-    """Batch-translate prose blocks via JSON array with per-segment fallback."""
+) -> tuple[list[str], int]:
+    """Batch-translate prose blocks with retry, split-batch downgrade, and per-segment fallback."""
     if not segments:
-        return []
-    if len(segments) == 1:
-        return [await _translate_single_segment(llm_client, segments[0], paper_title)]
+        return [], 0
 
-    results: list[str] = []
-    batch: list[str] = []
-    batch_chars = 0
-
-    async def flush_batch(items: list[str]) -> list[str]:
+    async def flush_batch(items: list[str]) -> tuple[list[str], int]:
         if len(items) == 1:
-            return [await _translate_single_segment(llm_client, items[0], paper_title)]
+            zh, fell_back = await _translate_single_with_fallback(
+                llm_client, items[0], paper_title
+            )
+            return [zh], (1 if fell_back else 0)
 
         payload_json = json.dumps(items, ensure_ascii=False)
         messages = [
@@ -563,33 +697,86 @@ async def translate_segments_with_llm(
                 ),
             },
         ]
-        raw = await llm_client.chat_completion(
-            messages=messages,
-            temperature=0.1,
-            max_tokens=3200,
+        batch_max_tokens = min(
+            _MAX_OUTPUT_TOKENS_CAP,
+            max(_BATCH_MIN_MAX_TOKENS, sum(len(item) for item in items) * 2),
         )
-        parsed = _extract_json_array(raw)
-        if parsed is not None and len(parsed) == len(items) and all(parsed):
-            return parsed
+        try:
+            raw = await _call_llm_with_retry(
+                llm_client,
+                messages=messages,
+                temperature=0.1,
+                max_tokens=batch_max_tokens,
+                max_retries=_BATCH_MAX_RETRIES,
+            )
+            parsed = _extract_json_array(raw)
+            if parsed is not None and len(parsed) == len(items) and all(parsed):
+                return parsed, 0
+            logger.warning(
+                "Batch translation (%d items) returned mismatched/unparseable JSON; downgrading.",
+                len(items),
+            )
+        except LLMServiceError as exc:
+            if _is_fatal_llm_error(exc):
+                raise
+            logger.warning(
+                "Batch translation (%d items) failed (code=%s): %s; downgrading to smaller chunks.",
+                len(items),
+                exc.code,
+                exc,
+            )
 
-        # Fallback: translate one-by-one when batch JSON structure mismatches.
+        # Split larger batches in half to isolate problematic blocks; fall back to single-segment for pairs.
+        if len(items) > 2:
+            mid = len(items) // 2
+            left_out, left_fb = await flush_batch(items[:mid])
+            right_out, right_fb = await flush_batch(items[mid:])
+            return left_out + right_out, left_fb + right_fb
+
         fallback_out: list[str] = []
+        fallback_count = 0
         for item in items:
-            fallback_out.append(await _translate_single_segment(llm_client, item, paper_title))
-        return fallback_out
+            zh, fell_back = await _translate_single_with_fallback(
+                llm_client, item, paper_title
+            )
+            fallback_out.append(zh)
+            if fell_back:
+                fallback_count += 1
+        return fallback_out, fallback_count
+
+    results: list[str] = []
+    total_fallbacks = 0
+    batch: list[str] = []
+    batch_chars = 0
 
     for seg in segments:
         if batch and (len(batch) >= _BATCH_MAX_ITEMS or batch_chars + len(seg) > _BATCH_MAX_CHARS):
-            results.extend(await flush_batch(batch))
+            out, fb = await flush_batch(batch)
+            results.extend(out)
+            total_fallbacks += fb
             batch = []
             batch_chars = 0
         batch.append(seg)
         batch_chars += len(seg)
 
     if batch:
-        results.extend(await flush_batch(batch))
+        out, fb = await flush_batch(batch)
+        results.extend(out)
+        total_fallbacks += fb
 
-    return results
+    return results, total_fallbacks
+
+
+async def translate_segments_with_llm(
+    llm_client: LLMClient,
+    segments: list[str],
+    paper_title: str,
+) -> list[str]:
+    """Batch-translate prose blocks via JSON array with retry and per-segment fallback."""
+    translations, _fallbacks = await translate_segments_with_llm_detailed(
+        llm_client, segments, paper_title
+    )
+    return translations
 
 
 def _build_download_filename(title: str | None, paper_id: str, mode: ExportMode) -> str:
@@ -679,6 +866,7 @@ class BilingualExportService:
             "mode": mode,
             "cached": False,
             "error": None,
+            "warning": None,
             "download_url": None,
             "updated_at": None,
         }
@@ -693,6 +881,7 @@ class BilingualExportService:
             "mode": record.get("mode", "side_by_side"),
             "cached": cached,
             "error": record.get("error"),
+            "warning": record.get("warning"),
             "download_url": record.get("download_url"),
             "updated_at": record.get("updated_at"),
         }
@@ -825,6 +1014,15 @@ class BilingualExportService:
         if prev_task is not None and not prev_task.done():
             prev_task.cancel()
 
+        # Clear persisted segment translation cache only on explicit refresh.
+        if refresh:
+            tx_cache_file = export_tx_cache_path(self.settings.resolved_cache_dir, paper_id)
+            try:
+                if tx_cache_file.is_file():
+                    tx_cache_file.unlink()
+            except OSError:
+                pass
+
         job_id = new_id("exp")
         job_record: dict[str, Any] = {
             "job_id": job_id,
@@ -836,6 +1034,7 @@ class BilingualExportService:
             "mode": resolved_mode,
             "cached": False,
             "error": None,
+            "warning": None,
             "download_url": None,
             "pdf_mtime": pdf_mtime,
             "requested_max_pages": max_pages,
@@ -856,15 +1055,63 @@ class BilingualExportService:
         self._tasks[key] = task
         return self._public_status(job_record, cached=False)
 
-    async def _translate_segments(self, segments: list[str], paper_title: str) -> list[str]:
-        if not segments:
-            return []
+    def _current_cache_model(self) -> str:
         if self.translate_fn is not None:
-            translated = await self.translate_fn(segments, paper_title)
-            if len(translated) != len(segments):
+            return "__custom__"
+        return self.llm_client.settings_store.get().model.strip() or "default"
+
+    async def _translate_segments_with_cache(
+        self,
+        segments: list[str],
+        paper_title: str,
+        tx_cache: dict[str, str],
+        model_key: str,
+    ) -> tuple[list[str], int, bool]:
+        if not segments:
+            return [], 0, False
+
+        resolved: list[str] = [""] * len(segments)
+        missing_indices: list[int] = []
+        missing_segments: list[str] = []
+
+        for idx, seg in enumerate(segments):
+            cache_key = _translation_cache_key(model_key, seg)
+            cached_val = tx_cache.get(cache_key)
+            if cached_val:
+                resolved[idx] = cached_val
+            else:
+                missing_indices.append(idx)
+                missing_segments.append(seg)
+
+        if not missing_segments:
+            return resolved, 0, False
+
+        if self.translate_fn is not None:
+            translated = await self.translate_fn(missing_segments, paper_title)
+            if len(translated) != len(missing_segments):
                 raise RuntimeError("自定义翻译函数返回的译文数量与输入段数不一致")
-            return translated
-        return await translate_segments_with_llm(self.llm_client, segments, paper_title)
+            fallback_count = 0
+            clean_translated: list[str] = []
+            for item in translated:
+                cleaned = (item or "").strip() if isinstance(item, str) else ""
+                if not cleaned:
+                    fallback_count += 1
+                clean_translated.append(cleaned)
+        else:
+            clean_translated, fallback_count = await translate_segments_with_llm_detailed(
+                self.llm_client,
+                missing_segments,
+                paper_title,
+            )
+
+        cache_dirty = False
+        for idx, seg, zh in zip(missing_indices, missing_segments, clean_translated):
+            resolved[idx] = zh
+            if zh:
+                tx_cache[_translation_cache_key(model_key, seg)] = zh
+                cache_dirty = True
+
+        return resolved, fallback_count, cache_dirty
 
     async def _run_export_job(
         self,
@@ -878,7 +1125,11 @@ class BilingualExportService:
         paper_id = str(paper["id"])
         paper_title = str(paper.get("title") or paper_id)
         output_path = export_pdf_path(self.settings.resolved_exports_dir, paper_id, mode)
+        tx_cache_file = export_tx_cache_path(self.settings.resolved_cache_dir, paper_id)
         font_path = discover_cjk_font_path()
+        model_key = self._current_cache_model()
+        tx_cache = await asyncio.to_thread(_load_tx_cache, tx_cache_file)
+        total_fallbacks = 0
 
         src_doc: pymupdf.Document | None = None
         translated_doc: pymupdf.Document | None = None
@@ -895,7 +1146,22 @@ class BilingualExportService:
                 blocks = await asyncio.to_thread(extract_translatable_blocks, translated_doc[page_idx])
                 if blocks:
                     segments = [b.text for b in blocks]
-                    translations = await self._translate_segments(segments, paper_title)
+                    translations, page_fallbacks, cache_dirty = (
+                        await self._translate_segments_with_cache(
+                            segments,
+                            paper_title,
+                            tx_cache,
+                            model_key,
+                        )
+                    )
+                    total_fallbacks += page_fallbacks
+                    if cache_dirty:
+                        await asyncio.to_thread(
+                            _save_tx_cache_atomic,
+                            tx_cache_file,
+                            paper_id,
+                            tx_cache,
+                        )
                     await asyncio.to_thread(
                         apply_page_translations,
                         translated_doc[page_idx],
@@ -921,6 +1187,11 @@ class BilingualExportService:
             job_record["progress"] = 100
             job_record["current_page"] = target_pages
             job_record["error"] = None
+            job_record["warning"] = (
+                f"有 {total_fallbacks} 处段落翻译为空，已保留原文"
+                if total_fallbacks > 0
+                else None
+            )
             job_record["download_url"] = export_download_url(paper_id, mode)
             job_record["updated_at"] = utc_now_iso()
             self._write_meta(paper_id, mode, job_record)
@@ -930,12 +1201,14 @@ class BilingualExportService:
         except (LLMNotConfiguredError, LLMServiceError, ValueError) as exc:
             job_record["status"] = "failed"
             job_record["error"] = str(exc)
+            job_record["warning"] = None
             job_record["download_url"] = None
             job_record["updated_at"] = utc_now_iso()
             self._write_meta(paper_id, mode, job_record)
         except Exception as exc:
             job_record["status"] = "failed"
             job_record["error"] = f"双语 PDF 导出失败：{exc}"
+            job_record["warning"] = None
             job_record["download_url"] = None
             job_record["updated_at"] = utc_now_iso()
             self._write_meta(paper_id, mode, job_record)

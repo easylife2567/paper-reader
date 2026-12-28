@@ -425,6 +425,7 @@ class BilingualExportStatusOut(BaseModel):
     mode: BilingualExportMode = "side_by_side"
     cached: bool = False
     error: str | None = None
+    warning: str | None = None
     download_url: str | None = None
     updated_at: str | None = None
 

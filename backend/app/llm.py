@@ -19,6 +19,45 @@ class LLMNotConfiguredError(RuntimeError):
 class LLMServiceError(RuntimeError):
     """Raised when an upstream OpenAI-compatible LLM request fails."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "upstream_error",
+        retryable: bool = False,
+        status_code: int | None = None,
+        finish_reason: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+        self.status_code = status_code
+        self.finish_reason = finish_reason
+
+
+def _extract_message_text(content: Any) -> str:
+    """Normalize OpenAI-compatible message.content (str or multipart list) into plain text."""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                if part.strip():
+                    parts.append(part.strip())
+                continue
+            if not isinstance(part, dict):
+                continue
+            raw_text = part.get("text")
+            if isinstance(raw_text, dict):
+                raw_text = raw_text.get("value")
+            if not isinstance(raw_text, str):
+                raw_text = part.get("content") if isinstance(part.get("content"), str) else None
+            if isinstance(raw_text, str) and raw_text.strip():
+                parts.append(raw_text.strip())
+        return "\n".join(parts).strip()
+    return ""
+
 
 @dataclass(frozen=True)
 class LLMSettings:
@@ -180,12 +219,25 @@ class LLMClient:
             ) as client:
                 resp = await client.post(endpoint, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
-            raise LLMServiceError("模型接口请求超时，请检查网络或 Base URL 设置") from exc
+            raise LLMServiceError(
+                "模型接口请求超时，请检查网络或 Base URL 设置",
+                code="timeout",
+                retryable=True,
+            ) from exc
         except httpx.HTTPError as exc:
-            raise LLMServiceError(f"无法连接到模型接口：{exc}") from exc
+            raise LLMServiceError(
+                f"无法连接到模型接口：{exc}",
+                code="connection_error",
+                retryable=True,
+            ) from exc
 
-        if resp.status_code == 401 or resp.status_code == 403:
-            raise LLMServiceError("API Key 无效或无权限，请在设置中检查后重试")
+        if resp.status_code in (401, 403):
+            raise LLMServiceError(
+                "API Key 无效或无权限，请在设置中检查后重试",
+                code="auth_error",
+                retryable=False,
+                status_code=resp.status_code,
+            )
         if resp.status_code >= 400:
             detail = ""
             try:
@@ -199,25 +251,70 @@ class LLMClient:
             except ValueError:
                 detail = resp.text[:200]
             suffix = f"：{detail}" if detail else ""
-            raise LLMServiceError(f"模型接口返回错误 ({resp.status_code}){suffix}")
+            if resp.status_code == 429:
+                raise LLMServiceError(
+                    f"模型接口请求过于频繁 (429){suffix}",
+                    code="rate_limit",
+                    retryable=True,
+                    status_code=resp.status_code,
+                )
+            is_transient = resp.status_code >= 500 or resp.status_code in (408, 409)
+            raise LLMServiceError(
+                f"模型接口返回错误 ({resp.status_code}){suffix}",
+                code="server_error" if is_transient else "client_error",
+                retryable=is_transient,
+                status_code=resp.status_code,
+            )
 
         try:
             data = resp.json()
             choices = data.get("choices") or []
-            message = choices[0].get("message") or {}
+            choice = choices[0]
+            message = choice.get("message") or {}
             content = message.get("content")
-        except (ValueError, KeyError, IndexError, AttributeError) as exc:
-            raise LLMServiceError("模型接口返回格式无法解析") from exc
+            finish_reason_raw = choice.get("finish_reason")
+            finish_reason = (
+                str(finish_reason_raw).strip().lower()
+                if isinstance(finish_reason_raw, str) and finish_reason_raw.strip()
+                else None
+            )
+            reasoning_content = message.get("reasoning_content")
+            has_reasoning = bool(
+                isinstance(reasoning_content, str) and reasoning_content.strip()
+            )
+        except (ValueError, KeyError, IndexError, AttributeError, TypeError) as exc:
+            raise LLMServiceError(
+                "模型接口返回格式无法解析",
+                code="invalid_response",
+                retryable=True,
+            ) from exc
 
-        if isinstance(content, list):
-            parts = [
-                str(part.get("text", ""))
-                for part in content
-                if isinstance(part, dict) and part.get("text")
-            ]
-            content = "\n".join(parts)
+        extracted = _extract_message_text(content)
+        if not extracted:
+            if finish_reason == "content_filter":
+                raise LLMServiceError(
+                    "模型触发内容安全过滤，未返回内容",
+                    code="content_filter",
+                    retryable=False,
+                    finish_reason=finish_reason,
+                )
+            if finish_reason == "length":
+                msg = (
+                    "模型思考过程耗尽输出长度上限，未返回正文内容"
+                    if has_reasoning
+                    else "模型输出因长度上限被截断，未返回有效内容"
+                )
+                raise LLMServiceError(
+                    msg,
+                    code="length_truncated",
+                    retryable=True,
+                    finish_reason=finish_reason,
+                )
+            raise LLMServiceError(
+                "模型返回了空内容，请稍后重试",
+                code="empty_response",
+                retryable=True,
+                finish_reason=finish_reason,
+            )
 
-        if not isinstance(content, str) or not content.strip():
-            raise LLMServiceError("模型返回了空内容，请稍后重试")
-
-        return content.strip()
+        return extracted

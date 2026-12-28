@@ -7,13 +7,15 @@ from typing import Any
 
 import httpx
 import pymupdf
+import pytest
 from fastapi.testclient import TestClient
 
 from app.clients.academic import AcademicClient
 from app.config import BACKEND_DIR, Settings
 from app.db import Database, upsert_paper
-from app.llm import LLMClient, LLMSettingsStore
+from app.llm import LLMClient, LLMServiceError, LLMSettingsStore
 from app.main import create_app
+from app.services import bilingual_export_service as export_mod
 from app.services.bilingual_export_service import TranslateBatchFn
 
 
@@ -499,3 +501,405 @@ def test_export_max_pages_and_failure_status_persistence(tmp_path: Path) -> None
         assert failed_status["status"] == "failed"
         assert failed_status["error"] and "API Key" in failed_status["error"]
         assert failed_status["download_url"] is None
+
+
+def test_batch_empty_response_retries_and_downgrades_to_succeed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Batch returns empty content -> retries & downgrades to single-segment and finishes cleanly."""
+    monkeypatch.setattr(export_mod, "_RETRY_BASE_DELAY_SECONDS", 0.0)
+    batch_attempts = 0
+    single_calls: list[str] = []
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal batch_attempts
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][-1]["content"]
+
+        # Page 2 batch consistently returns empty content -> triggers batch retry then single-segment fallback
+        if "严格返回长度为 2 的 JSON 数组" in user_msg:
+            batch_attempts += 1
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": ""}}]},
+            )
+
+        single_calls.append(user_msg)
+        if "Attention Is All You Need" in user_msg:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "注意力就是你所需要的一切。"}}]},
+            )
+        if "Experiments demonstrate" in user_msg:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "实验表明模型翻译质量更优。"}}]},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "多头注意力支持多子空间并行建模。"}}]},
+        )
+
+    client, settings, db = _build_test_app(tmp_path, llm_handler=llm_handler)
+    settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = settings.pdf_dir / "batch_empty.pdf"
+    pdf_path.write_bytes(make_rich_multipage_pdf())
+    paper = _seed_paper(db, title="Batch Empty Recovery", arxiv_id="2403.00001", pdf_path=pdf_path)
+
+    with client:
+        client.put(
+            "/api/settings/llm",
+            json={
+                "base_url": "https://api.deepseek.com",
+                "model": "deepseek-flash",
+                "api_key": "sk-mock-deepseek-1111",
+            },
+        )
+        r = client.post(
+            f"/api/papers/{paper['id']}/export-bilingual",
+            json={"mode": "translated_only"},
+        )
+        assert r.status_code == 200
+        done = _wait_for_export(client, paper["id"], mode="translated_only")
+        assert done["status"] == "completed"
+        assert done["error"] is None
+        assert done["warning"] is None
+        assert batch_attempts == 2  # initial + 1 batch retry before downgrading
+        assert len(single_calls) == 3  # page 1 (1 block) + page 2 (2 downgraded blocks)
+
+        dl = client.get(done["download_url"])
+        assert dl.status_code == 200
+        out_doc = pymupdf.open(stream=dl.content, filetype="pdf")
+        try:
+            assert "注意力就是你所需要的一切" in out_doc[0].get_text()
+            p2_text = out_doc[1].get_text()
+            assert "实验表明模型翻译质量更优" in p2_text
+            assert "多头注意力支持多子空间并行建模" in p2_text
+        finally:
+            out_doc.close()
+
+
+def test_persistent_empty_segment_keeps_original_text_with_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When one block stays empty after retries, keep its original English and complete with warning."""
+    monkeypatch.setattr(export_mod, "_RETRY_BASE_DELAY_SECONDS", 0.0)
+    empty_block_attempts = 0
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal empty_block_attempts
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][-1]["content"]
+
+        # Page 2 batch fails with empty content -> downgrades to single-segment
+        if "严格返回长度为 2 的 JSON 数组" in user_msg:
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": ""}}]},
+            )
+
+        # Second block on page 2 always returns empty even after retries
+        if "Multi-head attention" in user_msg:
+            empty_block_attempts += 1
+            return httpx.Response(
+                200,
+                json={"choices": [{"finish_reason": "stop", "message": {"content": "   "}}]},
+            )
+
+        if "Attention Is All You Need" in user_msg:
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "第一页中文译文成功。"}}]},
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "第二页首段中文译文成功。"}}]},
+        )
+
+    client, settings, db = _build_test_app(tmp_path, llm_handler=llm_handler)
+    settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = settings.pdf_dir / "partial_fallback.pdf"
+    pdf_path.write_bytes(make_rich_multipage_pdf())
+    paper = _seed_paper(
+        db,
+        title="Partial Fallback Paper",
+        arxiv_id="2403.00002",
+        pdf_path=pdf_path,
+    )
+
+    with client:
+        client.put(
+            "/api/settings/llm",
+            json={
+                "base_url": "https://api.deepseek.com",
+                "model": "deepseek-flash",
+                "api_key": "sk-mock-deepseek-2222",
+            },
+        )
+        r = client.post(
+            f"/api/papers/{paper['id']}/export-bilingual",
+            json={"mode": "translated_only"},
+        )
+        assert r.status_code == 200
+        done = _wait_for_export(client, paper["id"], mode="translated_only")
+        assert done["status"] == "completed"
+        assert done["error"] is None
+        assert done["warning"] == "有 1 处段落翻译为空，已保留原文"
+        assert empty_block_attempts == 3  # 1 initial + 2 retries
+
+        dl = client.get(done["download_url"])
+        assert dl.status_code == 200
+        out_doc = pymupdf.open(stream=dl.content, filetype="pdf")
+        try:
+            assert "第一页中文译文成功" in out_doc[0].get_text()
+            p2_text = out_doc[1].get_text()
+            assert "第二页首段中文译文成功" in p2_text
+            # Original English text is preserved intact for the failed block
+            assert "Multi-head attention" in p2_text
+        finally:
+            out_doc.close()
+
+        # Verify empty/failed block was NOT persisted into the segment translation cache
+        tx_cache_file = settings.resolved_cache_dir / f"export_tx_{paper['id']}.json"
+        assert tx_cache_file.is_file()
+        tx_cache_data = json.loads(tx_cache_file.read_text(encoding="utf-8"))
+        entries = tx_cache_data["entries"]
+        assert len(entries) == 2
+        assert all(isinstance(v, str) and v.strip() for v in entries.values())
+
+
+def test_checkpoint_tx_cache_reuses_completed_pages_after_fatal_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Page 1 succeeds & persists cache, Page 2 hits fatal 401; retry skips Page 1 via cache."""
+    monkeypatch.setattr(export_mod, "_RETRY_BASE_DELAY_SECONDS", 0.0)
+    phase = {"fail_page2": True}
+    seen_page1_calls = 0
+    seen_page2_calls = 0
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen_page1_calls, seen_page2_calls
+        body = json.loads(request.content.decode("utf-8"))
+        user_msg = body["messages"][-1]["content"]
+
+        if "Attention Is All You Need" in user_msg:
+            seen_page1_calls += 1
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": "第1页已缓存的中文译文。"}}]},
+            )
+
+        seen_page2_calls += 1
+        if phase["fail_page2"]:
+            return httpx.Response(
+                401,
+                json={"error": {"message": "Unauthorized on page 2"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                ["第2页首段译文。", "第2页次段译文。"],
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    client, settings, db = _build_test_app(tmp_path, llm_handler=llm_handler)
+    settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = settings.pdf_dir / "checkpoint_resume.pdf"
+    pdf_path.write_bytes(make_rich_multipage_pdf())
+    paper = _seed_paper(
+        db,
+        title="Checkpoint Resume Paper",
+        arxiv_id="2403.00003",
+        pdf_path=pdf_path,
+    )
+
+    with client:
+        client.put(
+            "/api/settings/llm",
+            json={
+                "base_url": "https://api.deepseek.com",
+                "model": "deepseek-flash",
+                "api_key": "sk-mock-deepseek-3333",
+            },
+        )
+
+        # First attempt fails on page 2 with fatal 401
+        r1 = client.post(
+            f"/api/papers/{paper['id']}/export-bilingual",
+            json={"mode": "side_by_side", "refresh": False},
+        )
+        assert r1.status_code == 200
+        st1 = _wait_for_export(client, paper["id"], mode="side_by_side")
+        assert st1["status"] == "failed"
+        assert "API Key" in (st1["error"] or "")
+        assert seen_page1_calls == 1
+        assert seen_page2_calls == 1
+
+        # Page 1 translation is already checkpointed on disk
+        tx_cache_file = settings.resolved_cache_dir / f"export_tx_{paper['id']}.json"
+        assert tx_cache_file.is_file()
+        cached_entries = json.loads(tx_cache_file.read_text(encoding="utf-8"))["entries"]
+        assert len(cached_entries) == 1
+
+        # Fix upstream and retry with refresh=False -> Page 1 hits cache (0 new calls for Page 1)
+        phase["fail_page2"] = False
+        r2 = client.post(
+            f"/api/papers/{paper['id']}/export-bilingual",
+            json={"mode": "side_by_side", "refresh": False},
+        )
+        assert r2.status_code == 200
+        st2 = _wait_for_export(client, paper["id"], mode="side_by_side")
+        assert st2["status"] == "completed"
+        assert seen_page1_calls == 1  # Page 1 was NOT re-translated
+        assert seen_page2_calls == 2  # Only Page 2 was called on retry
+
+
+def test_llm_multipart_list_content_and_length_truncation_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multipart list message.content parsing and finish_reason='length' with reasoning_content."""
+    monkeypatch.setattr(export_mod, "_RETRY_BASE_DELAY_SECONDS", 0.0)
+    seen_max_tokens: list[int | None] = []
+    call_idx = 0
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        body = json.loads(request.content.decode("utf-8"))
+        seen_max_tokens.append(body.get("max_tokens"))
+
+        if call_idx == 1:
+            # First call simulates reasoning model exhausting max_tokens -> empty content + finish_reason='length'
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {
+                                "content": "",
+                                "reasoning_content": "Let me think carefully about this translation...",
+                            },
+                        }
+                    ]
+                },
+            )
+        # Retry succeeds with OpenAI multipart list content format
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": [
+                                {"type": "text", "text": "多段列表译文第一句。"},
+                                {"type": "text", "text": "多段列表译文第二句。"},
+                            ]
+                        },
+                    }
+                ]
+            },
+        )
+
+    store = LLMSettingsStore(tmp_path / "llm_settings.json")
+    store.update(
+        base_url="https://api.deepseek.com",
+        model="deepseek-flash",
+        api_key="sk-mock-list-4444",
+    )
+    client = LLMClient(store, transport=httpx.MockTransport(llm_handler))
+
+    # 1. Direct LLMClient call raises clear length_truncated retryable error
+    import asyncio
+
+    with pytest.raises(LLMServiceError) as exc_info:
+        asyncio.run(
+            client.chat_completion(
+                messages=[{"role": "user", "content": "Translate this."}],
+                max_tokens=1024,
+            )
+        )
+    assert exc_info.value.code == "length_truncated"
+    assert exc_info.value.retryable is True
+    assert exc_info.value.finish_reason == "length"
+    assert "思考过程" in str(exc_info.value)
+
+    # 2. Second direct call parses multipart list content cleanly
+    text = asyncio.run(
+        client.chat_completion(
+            messages=[{"role": "user", "content": "Translate this."}],
+            max_tokens=2048,
+        )
+    )
+    assert "多段列表译文第一句。" in text
+    assert "多段列表译文第二句。" in text
+
+    # 3. End-to-end helper retries on length_truncated with increased max_tokens
+    call_idx = 0
+    seen_max_tokens.clear()
+    translations, fallbacks = asyncio.run(
+        export_mod.translate_segments_with_llm_detailed(
+            client,
+            ["Attention is a key mechanism in modern transformers."],
+            "Test Paper",
+        )
+    )
+    assert fallbacks == 0
+    assert len(translations) == 1
+    assert "多段列表译文第一句。" in translations[0]
+    assert len(seen_max_tokens) == 2
+    assert (seen_max_tokens[1] or 0) > (seen_max_tokens[0] or 0)
+
+
+def test_fatal_auth_error_401_aborts_immediately_without_retries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fatal 401 auth errors must abort immediately without retrying or falling back to English."""
+    monkeypatch.setattr(export_mod, "_RETRY_BASE_DELAY_SECONDS", 0.0)
+    call_count = 0
+
+    def auth_fail_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return httpx.Response(401, json={"error": {"message": "Invalid API Key"}})
+
+    client, settings, db = _build_test_app(tmp_path, llm_handler=auth_fail_handler)
+    settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = settings.pdf_dir / "fatal_401.pdf"
+    pdf_path.write_bytes(make_rich_multipage_pdf())
+    paper = _seed_paper(db, title="Fatal 401 Paper", arxiv_id="2403.00004", pdf_path=pdf_path)
+
+    with client:
+        client.put(
+            "/api/settings/llm",
+            json={
+                "base_url": "https://api.deepseek.com",
+                "model": "deepseek-flash",
+                "api_key": "sk-invalid-key",
+            },
+        )
+        r = client.post(
+            f"/api/papers/{paper['id']}/export-bilingual",
+            json={"mode": "side_by_side"},
+        )
+        assert r.status_code == 200
+        st = _wait_for_export(client, paper["id"], mode="side_by_side")
+        assert st["status"] == "failed"
+        assert "API Key" in (st["error"] or "")
+        assert st["warning"] is None
+        assert call_count == 1  # Aborted immediately on the very first 401

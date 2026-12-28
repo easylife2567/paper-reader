@@ -579,16 +579,13 @@ async def _call_llm_with_retry(
                     messages=messages,
                     temperature=temperature,
                     max_tokens=current_max_tokens,
+                    disable_thinking=True,
                 )
             ).strip()
         except LLMServiceError as exc:
-            if not exc.retryable or attempt >= max_retries:
+            # LLMClient already performed thinking-disabled / expanded-token recovery for length_truncated.
+            if exc.code == "length_truncated" or not exc.retryable or attempt >= max_retries:
                 raise
-            if exc.code == "length_truncated":
-                current_max_tokens = min(
-                    _MAX_OUTPUT_TOKENS_CAP,
-                    max(current_max_tokens * 2, _BATCH_MIN_MAX_TOKENS),
-                )
             delay = _RETRY_BASE_DELAY_SECONDS * (2**attempt)
             logger.warning(
                 "LLM translation call failed on attempt %d/%d (code=%s): %s; retrying in %.2fs",

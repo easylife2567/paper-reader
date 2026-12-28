@@ -26,7 +26,7 @@ _REF_LINE_RE = re.compile(r"^\s*(?:\[\d+\]|\d+\.)\s+[A-Z]")
 
 _FULL_TEXT_CHAR_BUDGET = 30000
 _DIGEST_BASE_MAX_TOKENS = 8192
-_DIGEST_RETRY_MAX_TOKENS = 8192
+_DIGEST_RETRY_MAX_TOKENS = 16384
 _DIGEST_MAX_RETRIES = 2
 _RETRY_BASE_DELAY_SECONDS = 0.4
 
@@ -958,6 +958,7 @@ async def generate_paper_digest(
                 messages=messages,
                 temperature=0.2,
                 max_tokens=max_tokens,
+                disable_thinking=True,
             )
             parsed = _extract_json_object(raw_response)
             if parsed is None:
@@ -976,7 +977,7 @@ async def generate_paper_digest(
             break
         except LLMServiceError as exc:
             last_error = exc
-            if not exc.retryable or attempt >= _DIGEST_MAX_RETRIES:
+            if exc.code == "length_truncated" or not exc.retryable or attempt >= _DIGEST_MAX_RETRIES:
                 raise
             await asyncio.sleep(_RETRY_BASE_DELAY_SECONDS * (attempt + 1))
 

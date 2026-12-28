@@ -274,7 +274,8 @@ async def generate_paper_summary(
     raw_response = await llm_client.chat_completion(
         messages=messages,
         temperature=0.2,
-        max_tokens=1200,
+        max_tokens=2048,
+        disable_thinking=True,
     )
     parsed = _extract_json_object(raw_response)
     summary_data = _normalize_summary_payload(paper_id, parsed, raw_response)
@@ -332,7 +333,8 @@ async def translate_paper_content(
     translation = await llm_client.chat_completion(
         messages=messages,
         temperature=0.1,
-        max_tokens=2000,
+        max_tokens=4096,
+        disable_thinking=True,
     )
     return {
         "paper_id": paper_id,
@@ -464,7 +466,7 @@ async def ask_paper_question(
             {"role": "user", "content": user_prompt},
         ],
         temperature=0.2,
-        max_tokens=1200,
+        max_tokens=2048,
     )
 
     citations: list[dict[str, Any]] = []

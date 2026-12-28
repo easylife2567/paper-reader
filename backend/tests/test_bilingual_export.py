@@ -774,6 +774,7 @@ def test_llm_multipart_list_content_and_length_truncation_handling(
     monkeypatch.setattr(export_mod, "_RETRY_BASE_DELAY_SECONDS", 0.0)
     seen_max_tokens: list[int | None] = []
     call_idx = 0
+    fail_until_call = 2
 
     def llm_handler(request: httpx.Request) -> httpx.Response:
         nonlocal call_idx
@@ -781,8 +782,8 @@ def test_llm_multipart_list_content_and_length_truncation_handling(
         body = json.loads(request.content.decode("utf-8"))
         seen_max_tokens.append(body.get("max_tokens"))
 
-        if call_idx == 1:
-            # First call simulates reasoning model exhausting max_tokens -> empty content + finish_reason='length'
+        if call_idx <= fail_until_call:
+            # Simulate reasoning model exhausting max_tokens -> empty content + finish_reason='length'
             return httpx.Response(
                 200,
                 json={
@@ -823,7 +824,7 @@ def test_llm_multipart_list_content_and_length_truncation_handling(
     )
     client = LLMClient(store, transport=httpx.MockTransport(llm_handler))
 
-    # 1. Direct LLMClient call raises clear length_truncated retryable error
+    # 1. Direct LLMClient call raises clear length_truncated retryable error if retry also truncates
     import asyncio
 
     with pytest.raises(LLMServiceError) as exc_info:
@@ -838,7 +839,7 @@ def test_llm_multipart_list_content_and_length_truncation_handling(
     assert exc_info.value.finish_reason == "length"
     assert "思考过程" in str(exc_info.value)
 
-    # 2. Second direct call parses multipart list content cleanly
+    # 2. Next direct call parses multipart list content cleanly
     text = asyncio.run(
         client.chat_completion(
             messages=[{"role": "user", "content": "Translate this."}],
@@ -850,6 +851,7 @@ def test_llm_multipart_list_content_and_length_truncation_handling(
 
     # 3. End-to-end helper retries on length_truncated with increased max_tokens
     call_idx = 0
+    fail_until_call = 1
     seen_max_tokens.clear()
     translations, fallbacks = asyncio.run(
         export_mod.translate_segments_with_llm_detailed(

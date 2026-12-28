@@ -3,8 +3,11 @@ import type {
   AuthStatus,
   FeedbackAction,
   LLMSettings,
+  LibraryFilter,
+  LibraryResponse,
   Paper,
   PaperAskResponse,
+  PaperNeighborsResponse,
   PaperSummaryCacheResponse,
   PaperSummaryCard,
   PaperTranslation,
@@ -132,6 +135,46 @@ export async function getTopicDetail(topicId: string): Promise<TopicDetail> {
 
 export async function getPaper(paperId: string): Promise<Paper> {
   return requestJson<Paper>(`/api/papers/${encodeURIComponent(paperId)}`);
+}
+
+export async function setPaperFavorite(
+  paperId: string,
+  isFavorite: boolean,
+): Promise<Paper> {
+  return requestJson<Paper>(
+    `/api/papers/${encodeURIComponent(paperId)}/favorite`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ is_favorite: isFavorite }),
+    },
+  );
+}
+
+export async function getLibrary(params?: {
+  filter?: LibraryFilter;
+  topicId?: string | null;
+  q?: string;
+}): Promise<LibraryResponse> {
+  const qs = new URLSearchParams();
+  if (params?.filter) qs.set("filter", params.filter);
+  if (params?.topicId) qs.set("topic_id", params.topicId);
+  if (params?.q && params.q.trim()) qs.set("q", params.q.trim());
+  const suffix = qs.toString();
+  return requestJson<LibraryResponse>(`/api/library${suffix ? `?${suffix}` : ""}`);
+}
+
+export async function getPaperNeighbors(
+  paperId: string,
+  params?: { limit?: number; topicId?: string | null },
+): Promise<PaperNeighborsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.limit) qs.set("limit", String(params.limit));
+  if (params?.topicId) qs.set("topic_id", params.topicId);
+  const suffix = qs.toString();
+  return requestJson<PaperNeighborsResponse>(
+    `/api/papers/${encodeURIComponent(paperId)}/neighbors${suffix ? `?${suffix}` : ""}`,
+  );
 }
 
 export function getPaperPdfUrl(paperId: string): string {

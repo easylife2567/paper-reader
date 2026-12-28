@@ -55,7 +55,69 @@ class PaperOut(BaseModel):
     citation_count: int = 0
     role_tag: str | None = None
     is_seed: bool = False
+    is_favorite: bool = False
+    favorited_at: str | None = None
     created_at: str
+
+
+class FavoriteUpdateRequest(BaseModel):
+    is_favorite: bool
+
+
+LibraryFilter = Literal[
+    "favorites",
+    "all",
+    "reading",
+    "to_read",
+    "mastered",
+    "skimmed",
+    "deferred",
+]
+
+
+class LibraryPaperItemOut(PaperOut):
+    reading_state: ReadingStateOut | None = None
+    has_summary: bool = False
+    topic_ids: list[str] = Field(default_factory=list)
+
+
+class LibraryCountsOut(BaseModel):
+    favorites: int = 0
+    all: int = 0
+    reading: int = 0
+    to_read: int = 0
+    mastered: int = 0
+    skimmed: int = 0
+    deferred: int = 0
+
+
+class LibraryResponseOut(BaseModel):
+    filter: LibraryFilter
+    topic_id: str | None = None
+    q: str | None = None
+    counts: LibraryCountsOut
+    items: list[LibraryPaperItemOut] = Field(default_factory=list)
+
+
+class PaperNeighborNodeOut(BaseModel):
+    paper: PaperOut
+    direction: Literal["backward", "forward"]
+    relation_type: str
+    relation_label: str
+    reason: str
+    reading_state: ReadingStateOut | None = None
+    reading_status: ReadingStatus | None = None
+    is_favorite: bool = False
+
+
+class PaperNeighborsOut(BaseModel):
+    paper_id: str
+    paper: PaperOut
+    topic_id: str | None = None
+    backward: list[PaperNeighborNodeOut] = Field(default_factory=list)
+    forward: list[PaperNeighborNodeOut] = Field(default_factory=list)
+    total_backward: int = 0
+    total_forward: int = 0
 
 
 class TopicPaperOut(PaperOut):

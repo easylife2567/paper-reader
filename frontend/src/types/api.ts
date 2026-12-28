@@ -53,7 +53,63 @@ export interface Paper {
   citation_count: number;
   role_tag: string | null;
   is_seed: boolean;
+  is_favorite: boolean;
+  favorited_at: string | null;
   created_at: string;
+}
+
+export type LibraryFilter =
+  | "favorites"
+  | "all"
+  | "reading"
+  | "to_read"
+  | "mastered"
+  | "skimmed"
+  | "deferred";
+
+export interface LibraryPaperItem extends Paper {
+  reading_state: ReadingState | null;
+  has_summary: boolean;
+  topic_ids: string[];
+}
+
+export interface LibraryCounts {
+  favorites: number;
+  all: number;
+  reading: number;
+  to_read: number;
+  mastered: number;
+  skimmed: number;
+  deferred: number;
+}
+
+export interface LibraryResponse {
+  filter: LibraryFilter;
+  topic_id: string | null;
+  q: string | null;
+  counts: LibraryCounts;
+  items: LibraryPaperItem[];
+}
+
+export interface PaperNeighborNode {
+  paper: Paper;
+  direction: "backward" | "forward";
+  relation_type: string;
+  relation_label: string;
+  reason: string;
+  reading_state: ReadingState | null;
+  reading_status: ReadingStatus | null;
+  is_favorite: boolean;
+}
+
+export interface PaperNeighborsResponse {
+  paper_id: string;
+  paper: Paper;
+  topic_id: string | null;
+  backward: PaperNeighborNode[];
+  forward: PaperNeighborNode[];
+  total_backward: number;
+  total_forward: number;
 }
 
 export interface ReadingState {

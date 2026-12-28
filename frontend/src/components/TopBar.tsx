@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { formatYearVenue, READING_STATUS_OPTIONS } from "../lib/format";
 import type { Paper, ReadingStatus, TopicSummary } from "../types/api";
+import { FavoriteButton } from "./FavoriteButton";
 
 interface TopBarProps {
   topics: TopicSummary[];
@@ -9,6 +10,7 @@ interface TopBarProps {
   activePaper: Paper;
   previousPaper: { title: string } | null;
   isAnchor: boolean;
+  isLibraryOpen: boolean;
   readingStatus: ReadingStatus;
   displayName?: string | null;
   isUpdatingStatus: boolean;
@@ -17,6 +19,8 @@ interface TopBarProps {
   onGoBack: () => void;
   onSelectTopic: (topicId: string) => void;
   onOpenNewSeed: () => void;
+  onToggleLibrary: () => void;
+  onToggleFavorite: (paper: Paper) => void;
   onChangeStatus: (status: ReadingStatus) => void;
   onSetAnchor: () => void;
   onOpenSettings: () => void;
@@ -29,6 +33,7 @@ export function TopBar({
   activePaper,
   previousPaper,
   isAnchor,
+  isLibraryOpen,
   readingStatus,
   displayName,
   isUpdatingStatus,
@@ -37,6 +42,8 @@ export function TopBar({
   onGoBack,
   onSelectTopic,
   onOpenNewSeed,
+  onToggleLibrary,
+  onToggleFavorite,
   onChangeStatus,
   onSetAnchor,
   onOpenSettings,
@@ -145,7 +152,7 @@ export function TopBar({
           </>
         )}
 
-        <div className="flex items-baseline gap-2.5 min-w-0 flex-1">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           <h1
             className="font-paper-serif text-[14.5px] font-medium text-[#1B1A18] truncate"
             title={activePaper.title}
@@ -155,6 +162,11 @@ export function TopBar({
           <span className="text-[12px] text-[#8C877E] shrink-0 hidden sm:inline tabular-nums">
             {formatYearVenue(activePaper)}
           </span>
+          <FavoriteButton
+            isFavorite={Boolean(activePaper.is_favorite)}
+            onToggle={() => onToggleFavorite(activePaper)}
+            size="sm"
+          />
           {!isAnchor && (
             <button
               type="button"
@@ -168,8 +180,22 @@ export function TopBar({
         </div>
       </div>
 
-      {/* Right: Quiet reading status + Settings + Sidebar toggle */}
+      {/* Right: Library entry + Quiet reading status + Settings + Sidebar toggle */}
       <div className="flex items-center gap-2 shrink-0">
+        <button
+          type="button"
+          onClick={onToggleLibrary}
+          className={`px-2.5 py-1 text-[12.5px] rounded-md transition-colors ${
+            isLibraryOpen
+              ? "text-[#1B1A18] font-medium bg-[#EFECE5]"
+              : "text-[#5C5852] hover:text-[#1B1A18] hover:bg-[#F2EFE8]"
+          }`}
+          title={isLibraryOpen ? "返回阅读器" : "打开文献库"}
+        >
+          文献库
+        </button>
+
+        <span className="h-3.5 w-px bg-[#E0DCD3]" aria-hidden="true" />
         <div className="relative" ref={statusMenuRef}>
           <button
             type="button"

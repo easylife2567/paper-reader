@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS papers (
     citation_count INTEGER NOT NULL DEFAULT 0,
     role_tag TEXT,
     is_seed INTEGER NOT NULL DEFAULT 0 CHECK (is_seed IN (0, 1)),
+    is_favorite INTEGER NOT NULL DEFAULT 0 CHECK (is_favorite IN (0, 1)),
+    favorited_at TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -124,6 +126,28 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
 
 
+def _ensure_papers_favorite_columns(conn: sqlite3.Connection) -> None:
+    cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(papers)").fetchall()
+    }
+    if "is_favorite" not in cols:
+        conn.execute(
+            "ALTER TABLE papers ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0"
+        )
+    if "favorited_at" not in cols:
+        conn.execute("ALTER TABLE papers ADD COLUMN favorited_at TEXT")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_papers_favorite ON papers(is_favorite, favorited_at)"
+    )
+
+
+def init_db(db_path: Path) -> Database:
+    db = Database(db_path)
+    db.init()
+    return db
+
+
 class Database:
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -132,6 +156,7 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as conn:
             conn.executescript(SCHEMA_SQL)
+            _ensure_papers_favorite_columns(conn)
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:
@@ -157,6 +182,8 @@ def serialize_paper_row(row: sqlite3.Row) -> dict[str, Any]:
         except json.JSONDecodeError:
             data["authors"] = []
     data["is_seed"] = bool(data.get("is_seed", 0))
+    data["is_favorite"] = bool(data.get("is_favorite", 0))
+    data["favorited_at"] = data.get("favorited_at")
     return data
 
 

@@ -35,6 +35,7 @@ interface SidebarProps {
   busyPaperId: string | null;
   onOpenPaper: (paper: Paper, item?: RecommendationItem) => void;
   onSetAnchor: (paper: Paper) => void;
+  onToggleFavorite: (paper: Paper) => void;
   onFeedback: (item: RecommendationItem, action: FeedbackAction) => void;
   onDismissQuestion: (questionId: string) => void;
   onRefreshRecommendations: () => void;
@@ -42,6 +43,8 @@ interface SidebarProps {
   timeline: TopicTimeline | null;
   timelineLoading: boolean;
   timelineError: string | null;
+  isTreeOpen: boolean;
+  onToggleTreeView: () => void;
   onRefreshTimeline: () => void;
   // Summary
   summary: PaperSummaryCard | null;
@@ -81,12 +84,15 @@ export function Sidebar({
   busyPaperId,
   onOpenPaper,
   onSetAnchor,
+  onToggleFavorite,
   onFeedback,
   onDismissQuestion,
   onRefreshRecommendations,
   timeline,
   timelineLoading,
   timelineError,
+  isTreeOpen,
+  onToggleTreeView,
   onRefreshTimeline,
   summary,
   summaryChecking,
@@ -157,6 +163,7 @@ export function Sidebar({
             busyPaperId={busyPaperId}
             onOpenPaper={onOpenPaper}
             onSetAnchor={onSetAnchor}
+            onToggleFavorite={onToggleFavorite}
             onFeedback={onFeedback}
             onDismissQuestion={onDismissQuestion}
             onRefresh={onRefreshRecommendations}
@@ -169,8 +176,11 @@ export function Sidebar({
             loading={timelineLoading}
             errorMessage={timelineError}
             activePaperId={activePaper.id}
+            isTreeOpen={isTreeOpen}
             onOpenPaper={(paper) => onOpenPaper(paper)}
             onSetAnchor={onSetAnchor}
+            onToggleFavorite={onToggleFavorite}
+            onToggleTreeView={onToggleTreeView}
             onRefresh={onRefreshTimeline}
           />
         )}

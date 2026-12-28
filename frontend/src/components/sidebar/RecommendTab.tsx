@@ -9,6 +9,7 @@ import type {
   RecommendationItem,
   TopicRecommendations,
 } from "../../types/api";
+import { FavoriteButton } from "../FavoriteButton";
 
 interface RecommendTabProps {
   recommendations: TopicRecommendations | null;
@@ -19,6 +20,7 @@ interface RecommendTabProps {
   busyPaperId: string | null;
   onOpenPaper: (paper: Paper, item?: RecommendationItem) => void;
   onSetAnchor: (paper: Paper) => void;
+  onToggleFavorite: (paper: Paper) => void;
   onFeedback: (item: RecommendationItem, action: FeedbackAction) => void;
   onDismissQuestion: (questionId: string) => void;
   onRefresh: () => void;
@@ -33,6 +35,7 @@ interface RecommendationCardProps {
   onSelect: () => void;
   onOpen: () => void;
   onSetAnchor: () => void;
+  onToggleFavorite: () => void;
   onFeedback: (action: FeedbackAction) => void;
 }
 
@@ -45,6 +48,7 @@ function RecommendationCard({
   onSelect,
   onOpen,
   onSetAnchor,
+  onToggleFavorite,
   onFeedback,
 }: RecommendationCardProps) {
   const read = isReadStatus(status);
@@ -74,11 +78,19 @@ function RecommendationCard({
         >
           {item.paper.title}
         </button>
-        {read && statusLabel && (
-          <span className="text-[11px] text-[#A39E95] shrink-0 pt-0.5">
-            {statusLabel}
-          </span>
-        )}
+        <div className="flex items-center gap-1 shrink-0 pt-0.5">
+          {read && statusLabel && (
+            <span className="text-[11px] text-[#A39E95]">
+              {statusLabel}
+            </span>
+          )}
+          <FavoriteButton
+            isFavorite={Boolean(item.paper.is_favorite)}
+            onToggle={onToggleFavorite}
+            size="sm"
+            hoverReveal={!selected}
+          />
+        </div>
       </div>
 
       <p className="mt-1 text-[12px] text-[#8C877E] tabular-nums">
@@ -172,6 +184,7 @@ export function RecommendTab({
   busyPaperId,
   onOpenPaper,
   onSetAnchor,
+  onToggleFavorite,
   onFeedback,
   onDismissQuestion,
   onRefresh,
@@ -235,6 +248,7 @@ export function RecommendTab({
                   onSelect={() => setSelectedKey((prev) => (prev === key ? null : key))}
                   onOpen={() => onOpenPaper(item.paper, item)}
                   onSetAnchor={() => onSetAnchor(item.paper)}
+                  onToggleFavorite={() => onToggleFavorite(item.paper)}
                   onFeedback={(action) => onFeedback(item, action)}
                 />
               );
@@ -268,6 +282,7 @@ export function RecommendTab({
                   onSelect={() => setSelectedKey((prev) => (prev === key ? null : key))}
                   onOpen={() => onOpenPaper(item.paper, item)}
                   onSetAnchor={() => onSetAnchor(item.paper)}
+                  onToggleFavorite={() => onToggleFavorite(item.paper)}
                   onFeedback={(action) => onFeedback(item, action)}
                 />
               );
@@ -310,6 +325,7 @@ export function RecommendTab({
                     onSelect={() => setSelectedKey((prev) => (prev === key ? null : key))}
                     onOpen={() => onOpenPaper(item.paper, item)}
                     onSetAnchor={() => onSetAnchor(item.paper)}
+                    onToggleFavorite={() => onToggleFavorite(item.paper)}
                     onFeedback={(action) => onFeedback(item, action)}
                   />
                 );

@@ -8,14 +8,18 @@ import {
   isReadStatus,
 } from "../../lib/format";
 import type { Paper, TimelineNode, TopicTimeline } from "../../types/api";
+import { FavoriteButton } from "../FavoriteButton";
 
 interface TimelineTabProps {
   timeline: TopicTimeline | null;
   loading: boolean;
   errorMessage: string | null;
   activePaperId: string;
+  isTreeOpen: boolean;
   onOpenPaper: (paper: Paper) => void;
   onSetAnchor: (paper: Paper) => void;
+  onToggleFavorite: (paper: Paper) => void;
+  onToggleTreeView: () => void;
   onRefresh: () => void;
 }
 
@@ -40,12 +44,14 @@ function TimelineItem({
   isActive = false,
   onOpen,
   onSetAnchor,
+  onToggleFavorite,
 }: {
   node: TimelineNode;
   isAnchor?: boolean;
   isActive?: boolean;
   onOpen: () => void;
   onSetAnchor: () => void;
+  onToggleFavorite: () => void;
 }) {
   const read = isReadStatus(node.reading_state?.status);
   const statusLabel = formatReadingStatus(node.reading_state?.status);
@@ -84,11 +90,19 @@ function TimelineItem({
         >
           {node.paper.title}
         </button>
-        {rightStatusText && (
-          <span className="text-[11px] text-[#9B968D] shrink-0 pt-0.5">
-            {rightStatusText}
-          </span>
-        )}
+        <div className="flex items-center gap-1 shrink-0 pt-0.5">
+          {rightStatusText && (
+            <span className="text-[11px] text-[#9B968D]">
+              {rightStatusText}
+            </span>
+          )}
+          <FavoriteButton
+            isFavorite={Boolean(node.paper.is_favorite)}
+            onToggle={onToggleFavorite}
+            size="sm"
+            hoverReveal={!isAnchor}
+          />
+        </div>
       </div>
 
       {authorsText && (
@@ -135,8 +149,11 @@ export function TimelineTab({
   loading,
   errorMessage,
   activePaperId,
+  isTreeOpen,
   onOpenPaper,
   onSetAnchor,
+  onToggleFavorite,
+  onToggleTreeView,
   onRefresh,
 }: TimelineTabProps) {
   if (loading && !timeline) {
@@ -176,13 +193,24 @@ export function TimelineTab({
 
   return (
     <div className="space-y-5 pb-6">
-      {/* Quiet Chinese summary counts */}
-      <div className="flex items-center justify-between text-[11.5px] text-[#9B968D] tabular-nums">
-        <span>
+      {/* Quiet Chinese summary counts + visual tree toggle */}
+      <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[#ECE9E2]">
+        <span className="text-[11.5px] text-[#9B968D] tabular-nums">
           共 {totalCount} 篇 · 前置 {timeline.backward.length} · 演进 {timeline.forward.length}
           {readCount > 0 ? ` · 已读 ${readCount}` : ""}
+          {loading ? " · 更新中…" : ""}
         </span>
-        {loading && <span>更新中…</span>}
+        <button
+          type="button"
+          onClick={onToggleTreeView}
+          className={`shrink-0 text-[12px] transition-colors ${
+            isTreeOpen
+              ? "text-[#1B1A18] font-medium underline underline-offset-4 decoration-[#1B1A18]"
+              : "text-[#5C5852] hover:text-[#1B1A18] underline underline-offset-4 decoration-[#D4CFC6]"
+          }`}
+        >
+          {isTreeOpen ? "收起文献树" : "展开文献树"}
+        </button>
       </div>
 
       <div className="relative pl-1.5">
@@ -205,6 +233,7 @@ export function TimelineTab({
                   isActive={node.paper.id === activePaperId}
                   onOpen={() => onOpenPaper(node.paper)}
                   onSetAnchor={() => onSetAnchor(node.paper)}
+                  onToggleFavorite={() => onToggleFavorite(node.paper)}
                 />
               ))}
             </ul>
@@ -220,6 +249,7 @@ export function TimelineTab({
               isActive={timeline.anchor.paper.id === activePaperId}
               onOpen={() => onOpenPaper(timeline.anchor!.paper)}
               onSetAnchor={() => onSetAnchor(timeline.anchor!.paper)}
+              onToggleFavorite={() => onToggleFavorite(timeline.anchor!.paper)}
             />
           </ul>
         </div>
@@ -238,6 +268,7 @@ export function TimelineTab({
                   isActive={node.paper.id === activePaperId}
                   onOpen={() => onOpenPaper(node.paper)}
                   onSetAnchor={() => onSetAnchor(node.paper)}
+                  onToggleFavorite={() => onToggleFavorite(node.paper)}
                 />
               ))}
             </ul>
@@ -296,11 +327,19 @@ export function TimelineTab({
                             >
                               {node.paper.title}
                             </button>
-                            {(isActive || statusLabel) && (
-                              <span className="text-[11px] text-[#9B968D] shrink-0 pt-0.5">
-                                {isActive ? "正在看" : statusLabel}
-                              </span>
-                            )}
+                            <div className="flex items-center gap-1 shrink-0 pt-0.5">
+                              {(isActive || statusLabel) && (
+                                <span className="text-[11px] text-[#9B968D]">
+                                  {isActive ? "正在看" : statusLabel}
+                                </span>
+                              )}
+                              <FavoriteButton
+                                isFavorite={Boolean(node.paper.is_favorite)}
+                                onToggle={() => onToggleFavorite(node.paper)}
+                                size="sm"
+                                hoverReveal
+                              />
+                            </div>
                           </div>
                           {authorsText && (
                             <p

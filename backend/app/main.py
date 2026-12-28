@@ -23,10 +23,14 @@ from app.schemas import (
     AuthSetupRequest,
     AuthStatusOut,
     CitationStats,
+    FavoriteUpdateRequest,
     LLMSettingsOut,
     LLMSettingsUpdate,
+    LibraryFilter,
+    LibraryResponseOut,
     PaperAskOut,
     PaperAskRequest,
+    PaperNeighborsOut,
     PaperOut,
     PaperPageTextOut,
     PaperSummaryCacheOut,
@@ -64,6 +68,11 @@ from app.services.auth_service import (
     SESSION_TTL_SECONDS,
     AuthError,
     AuthService,
+)
+from app.services.library_service import (
+    get_library,
+    get_paper_neighbors,
+    set_paper_favorite,
 )
 from app.services.pdf_service import (
     PDFDownloadError,
@@ -491,6 +500,59 @@ def create_app(
         if row is None:
             raise HTTPException(status_code=404, detail="Paper not found")
         return _serialize_paper_out(serialize_paper_row(row))
+
+    @app.put("/api/papers/{paper_id}/favorite", response_model=PaperOut)
+    def put_paper_favorite(
+        paper_id: str,
+        payload: FavoriteUpdateRequest,
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        try:
+            return set_paper_favorite(
+                db=db,
+                paper_id=paper_id,
+                is_favorite=payload.is_favorite,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/papers/{paper_id}/neighbors", response_model=PaperNeighborsOut)
+    def fetch_paper_neighbors(
+        paper_id: str,
+        limit: int = Query(default=4, ge=1, le=10),
+        topic_id: str | None = Query(default=None),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        try:
+            return get_paper_neighbors(
+                db=db,
+                paper_id=paper_id,
+                limit=limit,
+                topic_id=topic_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/library", response_model=LibraryResponseOut)
+    def fetch_library(
+        filter: LibraryFilter = Query(default="favorites"),
+        topic_id: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        try:
+            return get_library(
+                db=db,
+                settings=cfg,
+                filter_key=filter,
+                topic_id=topic_id,
+                q=q,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/papers/{paper_id}/pdf")
     def get_paper_pdf(paper_id: str, db: Database = Depends(get_db)) -> FileResponse:

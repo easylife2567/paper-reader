@@ -3,6 +3,7 @@ import type {
   QuestionDirection,
   QuestionStatus,
   ReadingStatus,
+  TreeNodeRole,
 } from "../types/api";
 
 export const READING_STATUS_OPTIONS: Array<{
@@ -47,6 +48,18 @@ const QUESTION_STATUS_LABEL_MAP: Record<string, string> = {
   answered: "已解决",
   dismissed: "已关闭",
 };
+
+const TREE_NODE_ROLE_LABEL_MAP: Record<TreeNodeRole, string> = {
+  current_anchor: "当前锚点",
+  history_anchor: "历史锚点",
+  candidate: "推荐候选",
+  question_leaf: "疑问支线",
+};
+
+export function formatTreeNodeRole(role?: TreeNodeRole | null): string {
+  if (!role) return "文献节点";
+  return TREE_NODE_ROLE_LABEL_MAP[role] ?? "文献节点";
+}
 
 export function formatReadingStatus(
   status?: ReadingStatus | string | null,

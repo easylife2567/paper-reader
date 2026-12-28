@@ -1,19 +1,9 @@
 import { AskTab, type AskTurn } from "./sidebar/AskTab";
-import { RecommendTab } from "./sidebar/RecommendTab";
 import { TimelineTab } from "./sidebar/TimelineTab";
 import { TranslateTab, type TranslationEntry } from "./sidebar/TranslateTab";
-import type {
-  FeedbackAction,
-  Paper,
-  ReadingStatus,
-  RecommendationItem,
-  SidebarTabId,
-  TopicRecommendations,
-  TopicTimeline,
-} from "../types/api";
+import type { Paper, SidebarTabId, TopicTree } from "../types/api";
 
 const TABS: Array<{ id: SidebarTabId; label: string }> = [
-  { id: "recommend", label: "推荐" },
   { id: "timeline", label: "脉络" },
   { id: "ask", label: "问 AI" },
   { id: "translate", label: "翻译" },
@@ -26,32 +16,30 @@ interface SidebarProps {
   currentPage: number;
   overlay?: boolean;
   onCloseOverlay?: () => void;
-  // Recommend
-  recommendations: TopicRecommendations | null;
-  recLoading: boolean;
-  recError: string | null;
-  readingStatusMap: Record<string, ReadingStatus>;
+  // Persistent Tree / Local Context (脉络)
+  topicTree: TopicTree | null;
+  treeLoading: boolean;
+  treeError: string | null;
   busyPaperId: string | null;
-  onOpenPaper: (paper: Paper, item?: RecommendationItem) => void;
-  onSetAnchor: (paper: Paper) => void;
-  onToggleFavorite: (paper: Paper) => void;
-  onFeedback: (item: RecommendationItem, action: FeedbackAction) => void;
+  favoriteOverrides: Record<
+    string,
+    { is_favorite: boolean; favorited_at: string | null }
+  >;
+  onOpenPaper: (paper: Paper) => void;
+  onSetAnchor: (paper: Paper) => Promise<void>;
+  onExpandNode: (paper: Paper, direction: "backward" | "forward") => Promise<void>;
+  onHideNode: (paper: Paper) => Promise<void>;
   onDismissQuestion: (questionId: string) => void;
-  onRefreshRecommendations: () => void;
-  // Timeline
-  timeline: TopicTimeline | null;
-  timelineLoading: boolean;
-  timelineError: string | null;
-  isTreeOpen: boolean;
-  onToggleTreeView: () => void;
-  onRefreshTimeline: () => void;
-  // Translate
+  onToggleFavorite: (paper: Paper) => void;
+  onOpenTreeView: () => void;
+  onRefreshTree: () => void;
+  // Translate (翻译)
   translations: TranslationEntry[];
   translateLoading: boolean;
   translateError: string | null;
   onTranslateCurrentPage: () => void;
   onClearTranslations: () => void;
-  // Ask
+  // Ask (问 AI)
   askTurns: AskTurn[];
   askDraftQuote: string | null;
   askLoading: boolean;
@@ -72,23 +60,19 @@ export function Sidebar({
   currentPage,
   overlay = false,
   onCloseOverlay,
-  recommendations,
-  recLoading,
-  recError,
-  readingStatusMap,
+  topicTree,
+  treeLoading,
+  treeError,
   busyPaperId,
+  favoriteOverrides,
   onOpenPaper,
   onSetAnchor,
-  onToggleFavorite,
-  onFeedback,
+  onExpandNode,
+  onHideNode,
   onDismissQuestion,
-  onRefreshRecommendations,
-  timeline,
-  timelineLoading,
-  timelineError,
-  isTreeOpen,
-  onToggleTreeView,
-  onRefreshTimeline,
+  onToggleFavorite,
+  onOpenTreeView,
+  onRefreshTree,
   translations,
   translateLoading,
   translateError,
@@ -113,12 +97,12 @@ export function Sidebar({
           : "w-[32%] min-w-[310px] max-w-[440px]"
       } shrink-0 h-full min-h-0 bg-[#FAF9F6] border-l border-[#E6E2DA] flex flex-col`}
     >
-      {/* Single quiet underline tab bar */}
+      {/* Single quiet underline 3-tab bar: 脉络（默认）| 问 AI | 翻译 */}
       <nav
         aria-label="侧边栏视图"
         className="h-10 shrink-0 px-5 border-b border-[#E6E2DA] flex items-center justify-between gap-2 select-none"
       >
-        <div className="h-full flex items-center gap-5">
+        <div className="h-full flex items-center gap-6">
           {TABS.map((tab) => {
             const active = tab.id === activeTab;
             return (
@@ -163,35 +147,22 @@ export function Sidebar({
           activeTab === "ask" ? "flex flex-col pb-4" : "overflow-y-auto"
         }`}
       >
-        {activeTab === "recommend" && (
-          <RecommendTab
-            recommendations={recommendations}
-            loading={recLoading}
-            errorMessage={recError}
-            activePaperId={activePaper.id}
-            readingStatusMap={readingStatusMap}
-            busyPaperId={busyPaperId}
-            onOpenPaper={onOpenPaper}
-            onSetAnchor={onSetAnchor}
-            onToggleFavorite={onToggleFavorite}
-            onFeedback={onFeedback}
-            onDismissQuestion={onDismissQuestion}
-            onRefresh={onRefreshRecommendations}
-          />
-        )}
-
         {activeTab === "timeline" && (
           <TimelineTab
-            timeline={timeline}
-            loading={timelineLoading}
-            errorMessage={timelineError}
+            tree={topicTree}
+            loading={treeLoading}
+            errorMessage={treeError}
             activePaperId={activePaper.id}
-            isTreeOpen={isTreeOpen}
-            onOpenPaper={(paper) => onOpenPaper(paper)}
+            busyPaperId={busyPaperId}
+            favoriteOverrides={favoriteOverrides}
+            onOpenPaper={onOpenPaper}
             onSetAnchor={onSetAnchor}
+            onExpandNode={onExpandNode}
+            onHideNode={onHideNode}
+            onDismissQuestion={onDismissQuestion}
             onToggleFavorite={onToggleFavorite}
-            onToggleTreeView={onToggleTreeView}
-            onRefresh={onRefreshTimeline}
+            onOpenTreeView={onOpenTreeView}
+            onRefresh={onRefreshTree}
           />
         )}
 

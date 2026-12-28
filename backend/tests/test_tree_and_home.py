@@ -829,3 +829,38 @@ def test_expand_tree_node_with_mocked_external_search(tmp_path: Path) -> None:
         assert "XLNet: Generalized Autoregressive Pretraining" in titles
         assert "DeBERTa: Decoding-enhanced BERT with Disentangled Attention" in titles
 
+
+def test_tree_node_action_accepts_backfill_alias(tmp_path: Path) -> None:
+    """node-action hide accepts both `refill` and `backfill` aliases."""
+    settings = _make_settings(tmp_path)
+    app = create_app(
+        settings=settings,
+        academic_client=_offline_academic_client(),
+        now_provider=lambda: FIXED_NOW,
+    )
+
+    with TestClient(app) as client:
+        ids = _seed_dag_fixture(app, settings)
+        topic_id = ids["topic_id"]
+
+        initial_tree = client.get(f"/api/topics/{topic_id}/tree").json()
+        backward_cands = [
+            n["paper_id"]
+            for n in initial_tree["nodes"]
+            if n["node_role"] == "candidate" and n["direction"] == "backward"
+        ]
+        assert len(backward_cands) >= 1
+        target_hide_id = backward_cands[0]
+
+        resp = client.post(
+            f"/api/topics/{topic_id}/tree/node-action",
+            json={"paper_id": target_hide_id, "action": "hide", "backfill": True},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["action"] == "hide"
+        assert len(body["refilled_paper_ids"]) == 1
+        assert body["refilled_paper_ids"][0] != target_hide_id
+        assert body["tree"]["hidden_count"] == 1
+
+

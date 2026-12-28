@@ -25,6 +25,7 @@ interface HomeViewProps {
   }) => Promise<void>;
   onOpenPaper: (topicId: string, paper: Paper) => void;
   onOpenTopic: (topicId: string) => void;
+  onOpenTopicTree: (topicId: string) => void;
   onOpenLibrary: () => void;
   onOpenSettings: () => void;
   onRefreshHome: () => void;
@@ -61,6 +62,7 @@ export function HomeView({
   onImportSeed,
   onOpenPaper,
   onOpenTopic,
+  onOpenTopicTree,
   onOpenLibrary,
   onOpenSettings,
   onRefreshHome,
@@ -167,29 +169,39 @@ export function HomeView({
 
   const renderTopicItem = (topic: HomeTopicItem) => (
     <li key={topic.id} className="py-3.5 first:pt-0 last:pb-0">
-      <button
-        type="button"
-        onClick={() => onOpenTopic(topic.id)}
-        className="group w-full text-left block"
-      >
-        <div className="flex items-baseline justify-between gap-3">
-          <span className="font-paper-serif text-[15.5px] text-[#1B1A18] group-hover:text-[#5C5852] transition-colors truncate">
-            {topic.name}
+      <div className="flex items-baseline justify-between gap-3">
+        <button
+          type="button"
+          onClick={() => onOpenTopic(topic.id)}
+          className="font-paper-serif text-[15.5px] text-[#1B1A18] hover:text-[#5C5852] transition-colors truncate text-left"
+          title={`继续阅读方向：${topic.name}`}
+        >
+          {topic.name}
+        </button>
+        <button
+          type="button"
+          onClick={() => onOpenTopicTree(topic.id)}
+          className="group inline-flex items-center gap-1 text-[12px] text-[#7A756D] hover:text-[#1B1A18] transition-colors shrink-0 tabular-nums"
+          title={`打开「${topic.name}」的持久文献树`}
+        >
+          <span>{topic.tree_node_count} 篇 · 文献树</span>
+          <span
+            aria-hidden="true"
+            className="inline-block transition-transform group-hover:translate-x-0.5"
+          >
+            →
           </span>
-          <span className="text-[12px] text-[#8C877E] shrink-0 tabular-nums">
-            {topic.tree_node_count} 篇脉络
-          </span>
-        </div>
-        {topic.goal && (
-          <p className="mt-1 text-[12.5px] text-[#7A756D] truncate">
-            {topic.goal}
-          </p>
-        )}
-        <p className="mt-1.5 text-[12px] text-[#8C877E] tabular-nums">
-          精读 {topic.mastered_count} · 待看 {topic.to_read_count} · 疑问{" "}
-          {topic.open_question_count}
+        </button>
+      </div>
+      {topic.goal && (
+        <p className="mt-1 text-[12.5px] text-[#7A756D] truncate">
+          {topic.goal}
         </p>
-      </button>
+      )}
+      <p className="mt-1.5 text-[12px] text-[#8C877E] tabular-nums">
+        精读 {topic.mastered_count} · 待看 {topic.to_read_count} · 疑问{" "}
+        {topic.open_question_count}
+      </p>
     </li>
   );
 
@@ -395,14 +407,23 @@ export function HomeView({
               )}
 
               <div className="mt-6 flex items-center justify-between gap-4">
-                <button
-                  type="button"
-                  onClick={() => onOpenPaper(hero.topic_id, hero.paper)}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-[#1B1A18] text-[#FAF9F6] text-[13px] hover:bg-[#33312D] transition-colors"
-                >
-                  <span>继续精读</span>
-                  <span aria-hidden="true">→</span>
-                </button>
+                <div className="flex items-center gap-4">
+                  <button
+                    type="button"
+                    onClick={() => onOpenPaper(hero.topic_id, hero.paper)}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-[#1B1A18] text-[#FAF9F6] text-[13px] hover:bg-[#33312D] transition-colors"
+                  >
+                    <span>继续精读</span>
+                    <span aria-hidden="true">→</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onOpenTopicTree(hero.topic_id)}
+                    className="text-[12.5px] text-[#6E6A63] hover:text-[#1B1A18] underline underline-offset-4 decoration-[#D4CFC6] transition-colors"
+                  >
+                    打开文献树
+                  </button>
+                </div>
 
                 {hero.last_page > 1 && (
                   <span className="text-[12px] text-[#8C877E] tabular-nums">

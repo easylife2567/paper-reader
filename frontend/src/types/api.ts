@@ -23,7 +23,6 @@ export type FeedbackAction =
   | "already_read";
 
 export type SidebarTabId =
-  | "recommend"
   | "timeline"
   | "ask"
   | "translate";

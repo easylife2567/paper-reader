@@ -13,9 +13,11 @@ import { TopBar } from "./components/TopBar";
 import type { AskTurn } from "./components/sidebar/AskTab";
 import type { TranslationEntry } from "./components/sidebar/TranslateTab";
 import {
+  applyTopicTreeNodeAction,
   askPaper,
   createQuestionBranch,
   createTopic,
+  expandTopicTreeNode,
   fetchPaperPdfFromArxiv,
   generatePaperDigest,
   getAuthStatus,
@@ -24,15 +26,12 @@ import {
   getPaper,
   getPaperPdfUrl,
   getTopicDetail,
-  getTopicRecommendations,
-  getTopicTimeline,
+  getTopicTree,
   importSeed,
   listTopics,
   logoutAuth,
   setPaperFavorite,
   setUnauthorizedHandler,
-  submitRecommendationFeedback,
-  switchTopicAnchor,
   translatePaper,
   updateQuestionBranch,
   updateReadingState,
@@ -41,7 +40,6 @@ import {
 import { buildQuestionTextFromSelection } from "./lib/format";
 import type {
   AuthStatus,
-  FeedbackAction,
   HomeOverview,
   LayoutMode,
   LibraryPaperItem,
@@ -50,20 +48,19 @@ import type {
   PdfHighlightTarget,
   ReadingState,
   ReadingStatus,
-  RecommendationItem,
   SidebarTabId,
-  TopicRecommendations,
   TopicSummary,
-  TopicTimeline,
+  TopicTree,
 } from "./types/api";
 
 const SIDEBAR_OPEN_KEY = "paperreader.sidebar_open";
 const LAST_TOPIC_KEY = "paperreader.last_topic_id";
 
 type MainViewMode = "home" | "reader" | "library" | "tree";
+type NavEntryKind = "home" | "paper" | "library" | "tree";
 
 interface NavHistoryEntry {
-  kind?: "home" | "paper" | "library";
+  kind?: NavEntryKind;
   topicId: string;
   paperId: string;
   title: string;
@@ -97,13 +94,23 @@ function readStoredSidebarOpen(): boolean {
 function buildNavigationUrl(
   topicId: string,
   paperId: string,
-  kind: "home" | "paper" | "library" = "paper",
+  kind: NavEntryKind = "paper",
 ): string {
   const url = new URL(window.location.href);
   if (kind === "home") {
     url.searchParams.delete("topic");
     url.searchParams.delete("paper");
     url.searchParams.delete("view");
+    return `${url.pathname}${url.search}${url.hash}`;
+  }
+  if (kind === "tree") {
+    url.searchParams.set("view", "tree");
+    if (topicId) {
+      url.searchParams.set("topic", topicId);
+    } else {
+      url.searchParams.delete("topic");
+    }
+    url.searchParams.delete("paper");
     return `${url.pathname}${url.search}${url.hash}`;
   }
   if (kind === "library") {
@@ -162,18 +169,18 @@ export function App() {
   const [activePaper, setActivePaper] = useState<Paper | null>(null);
   const [readingStates, setReadingStates] = useState<Record<string, ReadingState>>({});
 
-  // Cold-start & study home state
+  // Study home & cold-start state
   const [homeOverview, setHomeOverview] = useState<HomeOverview | null>(null);
   const [homeLoading, setHomeLoading] = useState(false);
   const [isImportingSeed, setIsImportingSeed] = useState(false);
   const [seedError, setSeedError] = useState<string | null>(null);
 
-  // Layout & modals (default quiet Study Home; dual-mode focus workspace in reader)
+  // Layout & modals (default quiet Study Home; 3-tab sidebar with 脉络 default)
   const [mainView, setMainView] = useState<MainViewMode>("home");
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("digest");
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readStoredSidebarOpen);
   const [compareSidebarOpen, setCompareSidebarOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<SidebarTabId>("recommend");
+  const [activeTab, setActiveTab] = useState<SidebarTabId>("timeline");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialFocus, setSettingsInitialFocus] = useState<"llm" | "seed">("llm");
 
@@ -205,26 +212,27 @@ export function App() {
   const navIndexRef = useRef(-1);
   const navSeqRef = useRef(0);
   const authenticatedRef = useRef(false);
+  const topicsRef = useRef<TopicSummary[]>([]);
 
   currentTopicRef.current = currentTopic;
   activePaperRef.current = activePaper;
   currentPageRef.current = currentPage;
   readingStatesRef.current = readingStates;
   authenticatedRef.current = Boolean(authStatus?.authenticated);
+  topicsRef.current = topics;
 
-  // Recommendations & timeline
-  const [recommendations, setRecommendations] = useState<TopicRecommendations | null>(null);
-  const [recLoading, setRecLoading] = useState(false);
-  const [recError, setRecError] = useState<string | null>(null);
-  const [busyPaperId, setBusyPaperId] = useState<string | null>(null);
+  // Persistent growing literature tree state (single source of truth for TreeView + Sidebar 脉络)
+  const [topicTree, setTopicTree] = useState<TopicTree | null>(null);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [treeError, setTreeError] = useState<string | null>(null);
+  const [treeBusyPaperId, setTreeBusyPaperId] = useState<string | null>(null);
+  const [treeBusyActionLabel, setTreeBusyActionLabel] = useState<string | null>(null);
+  const [treeHighlightedIds, setTreeHighlightedIds] = useState<string[]>([]);
+  const highlightTimerRef = useRef<number | null>(null);
   const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
   const [isSwitchingAnchor, setIsSwitchingAnchor] = useState(false);
 
-  const [timeline, setTimeline] = useState<TopicTimeline | null>(null);
-  const [timelineLoading, setTimelineLoading] = useState(false);
-  const [timelineError, setTimelineError] = useState<string | null>(null);
-
-  // Per-paper AI states (cached in memory across tab/paper switches; digest also synced from disk cache)
+  // Per-paper AI states (cached in memory across tab/paper switches; digest synced from disk cache)
   const [digestsByPaper, setDigestsByPaper] = useState<
     Record<string, PaperDigest | null>
   >({});
@@ -260,6 +268,22 @@ export function App() {
     }
   };
 
+  const flashTreeHighlights = useCallback((paperIds: string[]) => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    if (!paperIds.length) {
+      setTreeHighlightedIds([]);
+      return;
+    }
+    setTreeHighlightedIds(paperIds);
+    highlightTimerRef.current = window.setTimeout(() => {
+      setTreeHighlightedIds([]);
+      highlightTimerRef.current = null;
+    }, 3400);
+  }, []);
+
   const commitNavState = useCallback((nextStack: NavHistoryEntry[], nextIndex: number) => {
     navStackRef.current = nextStack;
     navIndexRef.current = nextIndex;
@@ -272,7 +296,14 @@ export function App() {
     const stack = navStackRef.current;
     if (idx < 0 || idx >= stack.length) return;
     const current = stack[idx];
-    if (current.kind === "library" || current.kind === "home" || current.page === page) return;
+    if (
+      current.kind === "library" ||
+      current.kind === "home" ||
+      current.kind === "tree" ||
+      current.page === page
+    ) {
+      return;
+    }
 
     const updatedEntry: NavHistoryEntry = { ...current, page };
     const nextStack = stack.slice();
@@ -289,7 +320,11 @@ export function App() {
       window.history.replaceState(
         state,
         "",
-        buildNavigationUrl(updatedEntry.topicId, updatedEntry.paperId, updatedEntry.kind ?? "paper"),
+        buildNavigationUrl(
+          updatedEntry.topicId,
+          updatedEntry.paperId,
+          updatedEntry.kind ?? "paper",
+        ),
       );
     } catch {
       // ignore History API restriction
@@ -329,14 +364,16 @@ export function App() {
 
       // Same kind + topic + paper -> update in place without pushing a duplicate entry
       const currentEntry = curStack[curIdx];
-      if (
-        currentEntry &&
-        (currentEntry.kind ?? "paper") === (normalizedEntry.kind ?? "paper") &&
-        (normalizedEntry.kind === "home" ||
-          (currentEntry.topicId === normalizedEntry.topicId &&
-            (normalizedEntry.kind === "library" ||
-              currentEntry.paperId === normalizedEntry.paperId)))
-      ) {
+      const sameKind =
+        (currentEntry?.kind ?? "paper") === (normalizedEntry.kind ?? "paper");
+      const sameTarget =
+        normalizedEntry.kind === "home" ||
+        (currentEntry?.topicId === normalizedEntry.topicId &&
+          (normalizedEntry.kind === "library" ||
+            normalizedEntry.kind === "tree" ||
+            currentEntry?.paperId === normalizedEntry.paperId));
+
+      if (currentEntry && sameKind && sameTarget) {
         const updated = {
           ...currentEntry,
           title: normalizedEntry.title,
@@ -405,13 +442,16 @@ export function App() {
     toastTimerRef.current = window.setTimeout(() => {
       setQuietToast(null);
       toastTimerRef.current = null;
-    }, 2600);
+    }, 2800);
   }, []);
 
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
+      }
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
       }
     };
   }, []);
@@ -428,36 +468,37 @@ export function App() {
 
       setActivePaper((prev) => (prev ? patchPaper(prev) : prev));
 
-      setRecommendations((prev) => {
+      setTopicTree((prev) => {
         if (!prev) return prev;
         return {
           ...prev,
-          anchor_paper: prev.anchor_paper ? patchPaper(prev.anchor_paper) : null,
-          backward: prev.backward.map((it) => ({ ...it, paper: patchPaper(it.paper) })),
-          forward: prev.forward.map((it) => ({ ...it, paper: patchPaper(it.paper) })),
-          question_branches: prev.question_branches.map((br) => ({
-            ...br,
-            recommendations: br.recommendations.map((it) => ({
-              ...it,
-              paper: patchPaper(it.paper),
-            })),
-          })),
+          nodes: prev.nodes.map((node) =>
+            node.paper_id === paperId
+              ? { ...node, is_favorite: isFavorite, paper: patchPaper(node.paper) }
+              : node,
+          ),
         };
       });
 
-      setTimeline((prev) => {
+      setHomeOverview((prev) => {
         if (!prev) return prev;
         return {
           ...prev,
-          anchor: prev.anchor
-            ? { ...prev.anchor, paper: patchPaper(prev.anchor.paper) }
+          continue_reading: prev.continue_reading
+            ? {
+                ...prev.continue_reading,
+                paper: patchPaper(prev.continue_reading.paper),
+              }
             : null,
-          backward: prev.backward.map((n) => ({ ...n, paper: patchPaper(n.paper) })),
-          forward: prev.forward.map((n) => ({ ...n, paper: patchPaper(n.paper) })),
-          question_branches: prev.question_branches.map((br) => ({
-            ...br,
-            nodes: br.nodes.map((n) => ({ ...n, paper: patchPaper(n.paper) })),
+          recent_papers: prev.recent_papers.map((rp) => ({
+            ...rp,
+            paper: patchPaper(rp.paper),
           })),
+          next_suggestions: prev.next_suggestions.map((sg) =>
+            sg.paper.id === paperId
+              ? { ...sg, is_favorite: isFavorite, paper: patchPaper(sg.paper) }
+              : sg,
+          ),
         };
       });
     },
@@ -507,29 +548,18 @@ export function App() {
     }
   }, []);
 
-  const refreshRecommendations = useCallback(async (topicId: string) => {
-    setRecLoading(true);
-    setRecError(null);
+  const refreshTopicTree = useCallback(async (topicId: string) => {
+    setTreeLoading(true);
+    setTreeError(null);
     try {
-      const rec = await getTopicRecommendations(topicId);
-      setRecommendations(rec);
+      const nextTree = await getTopicTree(topicId);
+      setTopicTree(nextTree);
+      return nextTree;
     } catch (err) {
-      setRecError(err instanceof Error ? err.message : "推荐加载失败");
+      setTreeError(err instanceof Error ? err.message : "文献树加载失败");
+      return null;
     } finally {
-      setRecLoading(false);
-    }
-  }, []);
-
-  const refreshTimeline = useCallback(async (topicId: string) => {
-    setTimelineLoading(true);
-    setTimelineError(null);
-    try {
-      const tl = await getTopicTimeline(topicId);
-      setTimeline(tl);
-    } catch (err) {
-      setTimelineError(err instanceof Error ? err.message : "脉络加载失败");
-    } finally {
-      setTimelineLoading(false);
+      setTreeLoading(false);
     }
   }, []);
 
@@ -577,6 +607,7 @@ export function App() {
 
         recordNavigation(
           {
+            kind: "paper",
             topicId: detail.topic.id,
             paperId: paperToShow.id,
             title: paperToShow.title,
@@ -593,10 +624,84 @@ export function App() {
       setAskError(null);
       setAskDraftQuote(null);
 
-      void refreshRecommendations(detail.topic.id);
-      void refreshTimeline(detail.topic.id);
+      void refreshTopicTree(detail.topic.id);
     },
-    [recordNavigation, refreshRecommendations, refreshTimeline],
+    [recordNavigation, refreshTopicTree],
+  );
+
+  const openTopicTreeWorkspace = useCallback(
+    async (
+      topicId: string,
+      options?: {
+        historyMode?: HistoryMode;
+        seq?: number;
+      },
+    ) => {
+      const historyMode = options?.historyMode ?? "push";
+      const seq = options?.seq ?? ++navSeqRef.current;
+
+      setMainView("tree");
+      setTreeError(null);
+      if (topicTree?.topic.id !== topicId) {
+        setTopicTree(null);
+      }
+
+      const matchedTopic =
+        currentTopicRef.current?.id === topicId
+          ? currentTopicRef.current
+          : topicsRef.current.find((t) => t.id === topicId) ?? null;
+
+      recordNavigation(
+        {
+          kind: "tree",
+          topicId,
+          paperId: "",
+          title: matchedTopic ? `${matchedTopic.name} · 文献树` : "持久文献树",
+          page: 1,
+        },
+        historyMode,
+      );
+
+      const treePromise = refreshTopicTree(topicId);
+      const needsDetail = currentTopicRef.current?.id !== topicId || !activePaperRef.current;
+
+      if (needsDetail) {
+        void getTopicDetail(topicId)
+          .then((detail) => {
+            if (seq !== navSeqRef.current) return;
+            const stateMap: Record<string, ReadingState> = {};
+            for (const p of detail.papers) {
+              if (p.reading_state) {
+                stateMap[p.id] = p.reading_state;
+              }
+            }
+            setCurrentTopic(detail.topic);
+            setReadingStates(stateMap);
+            if (detail.anchor_paper) {
+              const targetPage = Math.max(
+                1,
+                stateMap[detail.anchor_paper.id]?.last_page ?? 1,
+              );
+              setActivePaper(detail.anchor_paper);
+              setPaperStartPage(targetPage);
+              setCurrentPage(targetPage);
+            }
+            try {
+              window.localStorage.setItem(LAST_TOPIC_KEY, detail.topic.id);
+            } catch {
+              // ignore
+            }
+          })
+          .catch(() => {});
+      }
+
+      const loadedTree = await treePromise;
+      if (seq !== navSeqRef.current) return;
+      if (loadedTree) {
+        setCurrentTopic((prev) => (prev?.id === loadedTree.topic.id ? loadedTree.topic : prev ?? loadedTree.topic));
+      }
+    },
+    [recordNavigation, refreshTopicTree, topicTree?.topic.id],
   );
 
   // Hydrate cached digest from backend read-only endpoint when active paper changes (never invokes LLM)
@@ -721,8 +826,7 @@ export function App() {
   }, []);
 
   // Initial workspace bootstrap after authentication:
-  // If URL carries explicit ?topic=&paper=, jump straight to reader;
-  // otherwise land on the quiet Study HomeView.
+  // Supports ?view=tree&topic=<id>, ?topic=<id>&paper=<id>, ?view=library, or default HomeView.
   useEffect(() => {
     if (!authChecked || !authStatus?.authenticated) {
       return;
@@ -739,12 +843,23 @@ export function App() {
         if (cancelled) return;
         const anchoredTopics = allTopics.filter((t) => Boolean(t.anchor_paper_id));
         setTopics(anchoredTopics);
+        topicsRef.current = anchoredTopics;
         if (homeData) {
           setHomeOverview(homeData);
         }
 
         const { topicId: urlTopicId, paperId: urlPaperId, view: urlView } =
           readUrlNavigationParams();
+
+        if (urlView === "tree" && urlTopicId) {
+          const matchedTopic = anchoredTopics.find((t) => t.id === urlTopicId);
+          if (matchedTopic) {
+            await openTopicTreeWorkspace(matchedTopic.id, {
+              historyMode: "replace",
+            });
+            return;
+          }
+        }
 
         if (urlTopicId && urlPaperId) {
           const matchedTopic = anchoredTopics.find((t) => t.id === urlTopicId);
@@ -804,14 +919,20 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [authChecked, authStatus?.authenticated, loadTopicWorkspace, recordNavigation]);
+  }, [
+    authChecked,
+    authStatus?.authenticated,
+    loadTopicWorkspace,
+    openTopicTreeWorkspace,
+    recordNavigation,
+  ]);
 
   // Handle browser Back/Forward (and TopBar ← 返回 via history.back()) without pushing new entries
   useEffect(() => {
     const handlePopState = (event: PopStateEvent) => {
       const seq = ++navSeqRef.current;
 
-      let targetKind: "home" | "paper" | "library" = "paper";
+      let targetKind: NavEntryKind = "paper";
       let targetTopicId: string | null = null;
       let targetPaperId: string | null = null;
       let targetPage: number | undefined;
@@ -823,7 +944,9 @@ export function App() {
             ? "home"
             : event.state.kind === "library"
               ? "library"
-              : "paper";
+              : event.state.kind === "tree"
+                ? "tree"
+                : "paper";
         targetTopicId = event.state.topicId;
         targetPaperId = event.state.paperId;
         targetPage = typeof event.state.page === "number" ? event.state.page : undefined;
@@ -843,16 +966,19 @@ export function App() {
         const params = readUrlNavigationParams();
         targetTopicId = params.topicId;
         targetPaperId = params.paperId;
-        if (params.view === "library") {
+        if (params.view === "tree" && targetTopicId) {
+          targetKind = "tree";
+        } else if (params.view === "library") {
           targetKind = "library";
         } else if (!targetTopicId || !targetPaperId) {
           targetKind = "home";
         }
       }
 
+      const curStack = navStackRef.current;
+
       if (targetKind === "home") {
         setMainView("home");
-        const curStack = navStackRef.current;
         if (
           targetIdx !== null &&
           targetIdx >= 0 &&
@@ -866,9 +992,26 @@ export function App() {
         return;
       }
 
+      if (targetKind === "tree" && targetTopicId) {
+        if (
+          targetIdx !== null &&
+          targetIdx >= 0 &&
+          targetIdx < curStack.length &&
+          curStack[targetIdx].kind === "tree" &&
+          curStack[targetIdx].topicId === targetTopicId
+        ) {
+          navIndexRef.current = targetIdx;
+          setNavIndex(targetIdx);
+        }
+        void openTopicTreeWorkspace(targetTopicId, {
+          historyMode: "none",
+          seq,
+        });
+        return;
+      }
+
       if (targetKind === "library") {
         setMainView("library");
-        const curStack = navStackRef.current;
         if (
           targetIdx !== null &&
           targetIdx >= 0 &&
@@ -915,19 +1058,20 @@ export function App() {
             setHighlightTarget(null);
           }
 
-          const curStack = navStackRef.current;
+          const latestStack = navStackRef.current;
           const matchesExistingSlot =
             targetIdx !== null &&
             targetIdx >= 0 &&
-            targetIdx < curStack.length &&
-            curStack[targetIdx].topicId === targetTopicId &&
-            curStack[targetIdx].paperId === resolvedPaper.id;
+            targetIdx < latestStack.length &&
+            latestStack[targetIdx].topicId === targetTopicId &&
+            latestStack[targetIdx].paperId === resolvedPaper.id;
 
           if (matchesExistingSlot && targetIdx !== null) {
             navIndexRef.current = targetIdx;
             setNavIndex(targetIdx);
           } else {
             const rebuilt: NavHistoryEntry = {
+              kind: "paper",
               topicId: targetTopicId,
               paperId: resolvedPaper.id,
               title: resolvedPaper.title,
@@ -945,19 +1089,20 @@ export function App() {
         });
         if (seq !== navSeqRef.current) return;
 
-        const curStack = navStackRef.current;
+        const latestStack = navStackRef.current;
         const matchesExistingSlot =
           targetIdx !== null &&
           targetIdx >= 0 &&
-          targetIdx < curStack.length &&
-          curStack[targetIdx].topicId === targetTopicId &&
-          curStack[targetIdx].paperId === targetPaperId;
+          targetIdx < latestStack.length &&
+          latestStack[targetIdx].topicId === targetTopicId &&
+          latestStack[targetIdx].paperId === targetPaperId;
 
         if (matchesExistingSlot && targetIdx !== null) {
           navIndexRef.current = targetIdx;
           setNavIndex(targetIdx);
         } else if (resolvedPaper) {
           const rebuilt: NavHistoryEntry = {
+            kind: "paper",
             topicId: targetTopicId,
             paperId: resolvedPaper.id,
             title: resolvedPaper.title,
@@ -972,7 +1117,12 @@ export function App() {
 
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
-  }, [commitNavState, loadTopicWorkspace, refreshHomeOverview]);
+  }, [
+    commitNavState,
+    loadTopicWorkspace,
+    openTopicTreeWorkspace,
+    refreshHomeOverview,
+  ]);
 
   const handleGoHome = useCallback(() => {
     setMainView("home");
@@ -1019,14 +1169,21 @@ export function App() {
     [loadTopicWorkspace],
   );
 
+  const handleOpenTopicTree = useCallback(
+    (topicId: string) => {
+      void openTopicTreeWorkspace(topicId, { historyMode: "push" });
+    },
+    [openTopicTreeWorkspace],
+  );
+
   const handleGoBack = useCallback(() => {
-    const curEntry = navIndexRef.current >= 0 ? navStackRef.current[navIndexRef.current] : null;
+    const curEntry =
+      navIndexRef.current >= 0 ? navStackRef.current[navIndexRef.current] : null;
     if (mainView === "library" && (!currentTopicRef.current || !activePaperRef.current)) {
       handleGoHome();
       return;
     }
-    // If user opened Library/Tree directly without pushing a library entry, return straight to Reader
-    if (mainView !== "reader" && curEntry?.kind !== "library") {
+    if (mainView === "library" && curEntry?.kind !== "library") {
       setMainView("reader");
       return;
     }
@@ -1039,18 +1196,23 @@ export function App() {
   }, [handleGoHome, mainView, syncCurrentHistoryPage]);
 
   const handleToggleLibrary = useCallback(() => {
-    setMainView((prev) => (prev === "library" ? "reader" : "library"));
-  }, []);
-
-  const handleToggleTreeView = useCallback(() => {
     setMainView((prev) => {
-      const next = prev === "tree" ? "reader" : "tree";
-      if (next === "tree" && currentTopicRef.current) {
-        void refreshTimeline(currentTopicRef.current.id);
+      const next = prev === "library" ? "reader" : "library";
+      if (next === "library") {
+        recordNavigation(
+          {
+            kind: "library",
+            topicId: currentTopicRef.current?.id ?? "",
+            paperId: activePaperRef.current?.id ?? "",
+            title: "文献库",
+            page: Math.max(1, currentPageRef.current),
+          },
+          "push",
+        );
       }
       return next;
     });
-  }, [refreshTimeline]);
+  }, [recordNavigation]);
 
   const handleImportSeed = async (payload: {
     file: File | null;
@@ -1072,8 +1234,10 @@ export function App() {
         goal: payload.goal,
       });
       const updatedTopics = await listTopics();
-      setTopics(updatedTopics.filter((t) => Boolean(t.anchor_paper_id)));
-      setActiveTab("recommend");
+      const anchored = updatedTopics.filter((t) => Boolean(t.anchor_paper_id));
+      setTopics(anchored);
+      topicsRef.current = anchored;
+      setActiveTab("timeline");
       setMainView("reader");
       await loadTopicWorkspace(result.topic.id, result.seed_paper, {
         historyMode: hadActivePaper || navIndexRef.current >= 0 ? "push" : "replace",
@@ -1088,52 +1252,74 @@ export function App() {
     }
   };
 
-  const handleOpenPaper = async (paper: Paper, recItem?: RecommendationItem) => {
-    const seq = ++navSeqRef.current;
-    setMainView("reader");
-    setDigestError(null);
-    setTranslateError(null);
-    setAskError(null);
-    setAskDraftQuote(null);
-    setJumpRequest(null);
-    setHighlightTarget(null);
+  const handleOpenPaper = useCallback(
+    async (paper: Paper) => {
+      const seq = ++navSeqRef.current;
+      setMainView("reader");
+      setDigestError(null);
+      setTranslateError(null);
+      setAskError(null);
+      setAskDraftQuote(null);
+      setJumpRequest(null);
+      setHighlightTarget(null);
 
-    let resolvedPaper = paper;
-    try {
-      resolvedPaper = await getPaper(paper.id);
-    } catch {
-      resolvedPaper = paper;
-    }
-    if (seq !== navSeqRef.current) return;
+      let resolvedPaper = paper;
+      try {
+        resolvedPaper = await getPaper(paper.id);
+      } catch {
+        resolvedPaper = paper;
+      }
+      if (seq !== navSeqRef.current) return;
 
-    const targetPage = Math.max(1, readingStatesRef.current[resolvedPaper.id]?.last_page ?? 1);
-    setActivePaper(resolvedPaper);
-    setPaperStartPage(targetPage);
-    setCurrentPage(targetPage);
-
-    const topicId = currentTopicRef.current?.id;
-    if (topicId) {
-      recordNavigation(
-        {
-          topicId,
-          paperId: resolvedPaper.id,
-          title: resolvedPaper.title,
-          page: targetPage,
-        },
-        "push",
+      const targetPage = Math.max(
+        1,
+        readingStatesRef.current[resolvedPaper.id]?.last_page ?? 1,
       );
-    }
+      setActivePaper(resolvedPaper);
+      setPaperStartPage(targetPage);
+      setCurrentPage(targetPage);
 
-    if (currentTopic && recItem) {
-      void submitRecommendationFeedback(currentTopic.id, {
-        candidate_paper_id: recItem.paper.id,
-        direction: recItem.direction,
-        action: "click",
-        question_id: recItem.question_id,
-        log_id: recItem.log_id,
-      }).catch(() => {});
+      const topicId = currentTopicRef.current?.id ?? topicTree?.topic.id;
+      if (topicId) {
+        recordNavigation(
+          {
+            kind: "paper",
+            topicId,
+            paperId: resolvedPaper.id,
+            title: resolvedPaper.title,
+            page: targetPage,
+          },
+          "push",
+        );
+      }
+    },
+    [recordNavigation, topicTree?.topic.id],
+  );
+
+  const handleBackToReaderFromTree = useCallback(() => {
+    const targetPaper =
+      activePaperRef.current ??
+      (topicTree?.current_anchor_id
+        ? topicTree.nodes.find((n) => n.paper_id === topicTree.current_anchor_id)?.paper ??
+          null
+        : null);
+    if (!targetPaper) {
+      handleGoHome();
+      return;
     }
-  };
+    const prevIdx = navIndexRef.current - 1;
+    const prevEntry = prevIdx >= 0 ? navStackRef.current[prevIdx] : null;
+    if (
+      prevEntry &&
+      (prevEntry.kind ?? "paper") === "paper" &&
+      prevEntry.paperId === targetPaper.id &&
+      prevEntry.topicId === (currentTopicRef.current?.id ?? topicTree?.topic.id)
+    ) {
+      window.history.back();
+      return;
+    }
+    void handleOpenPaper(targetPaper);
+  }, [handleGoHome, handleOpenPaper, topicTree]);
 
   const handleOpenPaperFromLibrary = async (item: LibraryPaperItem) => {
     const topicId = currentTopicRef.current?.id;
@@ -1169,7 +1355,6 @@ export function App() {
       await handleOpenPaper(item);
       return;
     }
-    // Fallback if somehow no topic is loaded yet
     handleGoHome();
   };
 
@@ -1201,94 +1386,160 @@ export function App() {
         last_page: currentPage,
       });
       setReadingStates((prev) => ({ ...prev, [activePaper.id]: saved }));
-      void refreshRecommendations(currentTopic.id);
-      void refreshTimeline(currentTopic.id);
+      void refreshTopicTree(currentTopic.id);
     } finally {
       setIsUpdatingStatus(false);
     }
   };
 
-  const handleSetAnchor = async (paper: Paper) => {
-    if (!currentTopic) return;
-    const seq = ++navSeqRef.current;
-    const prevPaperId = activePaperRef.current?.id;
-    setIsSwitchingAnchor(true);
-    setRecError(null);
-    try {
-      const res = await switchTopicAnchor(currentTopic.id, paper.id);
-      if (seq !== navSeqRef.current) return;
+  // Persistent tree anchor switch: preserves all historical anchors and branches!
+  const handleSetAnchor = useCallback(
+    async (paper: Paper) => {
+      const topicId = currentTopicRef.current?.id ?? topicTree?.topic.id;
+      if (!topicId) return;
 
-      const targetPage =
-        res.anchor_paper.id === prevPaperId
-          ? Math.max(1, currentPageRef.current)
-          : Math.max(1, readingStatesRef.current[res.anchor_paper.id]?.last_page ?? 1);
+      setIsSwitchingAnchor(true);
+      setTreeBusyPaperId(paper.id);
+      setTreeBusyActionLabel("切换锚点…");
+      setTreeError(null);
+      try {
+        const res = await applyTopicTreeNodeAction(topicId, {
+          paper_id: paper.id,
+          action: "set_anchor",
+        });
+        setTopicTree(res.tree);
+        setCurrentTopic(res.tree.topic);
+        setTopics((prev) =>
+          prev.map((t) => (t.id === res.tree.topic.id ? res.tree.topic : t)),
+        );
+        if (res.refilled_paper_ids.length > 0) {
+          flashTreeHighlights([paper.id, ...res.refilled_paper_ids]);
+          showQuietToast(
+            `已切换锚点并生长 ${res.refilled_paper_ids.length} 篇新脉络，历史分支已保留`,
+          );
+        } else {
+          flashTreeHighlights([paper.id]);
+          showQuietToast("已切换锚点，历史锚点与分支已保留");
+        }
+        void refreshHomeOverview();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "切换锚点失败";
+        setTreeError(msg);
+        showQuietToast(msg);
+      } finally {
+        setIsSwitchingAnchor(false);
+        setTreeBusyPaperId(null);
+        setTreeBusyActionLabel(null);
+      }
+    },
+    [flashTreeHighlights, refreshHomeOverview, showQuietToast, topicTree?.topic.id],
+  );
 
-      setCurrentTopic(res.topic);
-      setActivePaper(res.anchor_paper);
-      if (res.anchor_paper.id !== prevPaperId) {
-        setPaperStartPage(targetPage);
-        setCurrentPage(targetPage);
-        setJumpRequest(null);
-        setHighlightTarget(null);
-      }
-      setRecommendations(res.recommendations);
-      setTopics((prev) =>
-        prev.map((t) => (t.id === res.topic.id ? res.topic : t)),
-      );
-      recordNavigation(
-        {
-          topicId: res.topic.id,
-          paperId: res.anchor_paper.id,
-          title: res.anchor_paper.title,
-          page: targetPage,
-        },
-        "push",
-      );
-      void refreshTimeline(currentTopic.id);
-    } catch (err) {
-      setRecError(err instanceof Error ? err.message : "切换锚点失败");
-    } finally {
-      setIsSwitchingAnchor(false);
-    }
-  };
+  const handleExpandTreeNode = useCallback(
+    async (paper: Paper, direction: "backward" | "forward") => {
+      const topicId = currentTopicRef.current?.id ?? topicTree?.topic.id;
+      if (!topicId) return;
 
-  const handleFeedback = async (item: RecommendationItem, action: FeedbackAction) => {
-    if (!currentTopic) return;
-    setBusyPaperId(item.paper.id);
-    setRecError(null);
-    try {
-      const res = await submitRecommendationFeedback(currentTopic.id, {
-        candidate_paper_id: item.paper.id,
-        direction: item.direction,
-        action,
-        question_id: item.question_id,
-        log_id: item.log_id,
-      });
-      if (res.reading_state) {
-        setReadingStates((prev) => ({
-          ...prev,
-          [item.paper.id]: res.reading_state!,
-        }));
+      setTreeBusyPaperId(paper.id);
+      setTreeBusyActionLabel(direction === "backward" ? "溯源中…" : "追踪中…");
+      setTreeError(null);
+      try {
+        const res = await expandTopicTreeNode(topicId, {
+          paper_id: paper.id,
+          direction,
+          limit: 3,
+        });
+        setTopicTree(res.tree);
+        if (res.added_node_ids.length > 0) {
+          flashTreeHighlights(res.added_node_ids);
+          showQuietToast(
+            direction === "backward"
+              ? `已向左溯源生长 ${res.added_node_ids.length} 篇文献`
+              : `已向右演进生长 ${res.added_node_ids.length} 篇文献`,
+          );
+        } else if (direction === "backward" && res.root_reached) {
+          showQuietToast("已达根基，暂无更早相关文献");
+        } else if (direction === "forward" && res.frontier_reached) {
+          showQuietToast("已达前沿，暂无更新相关文献");
+        } else {
+          showQuietToast("相关脉络均已在文献树中");
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "生长关联文献失败";
+        setTreeError(msg);
+        showQuietToast(msg);
+      } finally {
+        setTreeBusyPaperId(null);
+        setTreeBusyActionLabel(null);
       }
-      if (res.recommendations) {
-        setRecommendations(res.recommendations);
-      } else {
-        void refreshRecommendations(currentTopic.id);
+    },
+    [flashTreeHighlights, showQuietToast, topicTree?.topic.id],
+  );
+
+  const handleHideTreeNode = useCallback(
+    async (paper: Paper) => {
+      const topicId = currentTopicRef.current?.id ?? topicTree?.topic.id;
+      if (!topicId) return;
+
+      setTreeBusyPaperId(paper.id);
+      setTreeBusyActionLabel("处理中…");
+      setTreeError(null);
+      try {
+        const res = await applyTopicTreeNodeAction(topicId, {
+          paper_id: paper.id,
+          action: "hide",
+          refill: true,
+        });
+        setTopicTree(res.tree);
+        if (res.refilled_paper_ids.length > 0) {
+          flashTreeHighlights(res.refilled_paper_ids);
+          showQuietToast(
+            `已跳过并自动补位 ${res.refilled_paper_ids.length} 篇候选，可随时恢复`,
+          );
+        } else {
+          showQuietToast("已从文献树隐藏，可在顶部随时恢复");
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "隐藏节点失败";
+        setTreeError(msg);
+        showQuietToast(msg);
+      } finally {
+        setTreeBusyPaperId(null);
+        setTreeBusyActionLabel(null);
       }
-      void refreshTimeline(currentTopic.id);
-    } catch (err) {
-      setRecError(err instanceof Error ? err.message : "提交反馈失败");
-    } finally {
-      setBusyPaperId(null);
-    }
-  };
+    },
+    [flashTreeHighlights, showQuietToast, topicTree?.topic.id],
+  );
+
+  const handleRestoreTreeNode = useCallback(
+    async (paperId: string) => {
+      const topicId = currentTopicRef.current?.id ?? topicTree?.topic.id;
+      if (!topicId) return;
+
+      setTreeError(null);
+      try {
+        const res = await applyTopicTreeNodeAction(topicId, {
+          paper_id: paperId,
+          action: "restore",
+        });
+        setTopicTree(res.tree);
+        flashTreeHighlights([paperId]);
+        showQuietToast("已恢复到文献树");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "恢复节点失败";
+        setTreeError(msg);
+        showQuietToast(msg);
+      }
+    },
+    [flashTreeHighlights, showQuietToast, topicTree?.topic.id],
+  );
 
   const handleDismissQuestion = async (questionId: string) => {
     if (!currentTopic) return;
     try {
       await updateQuestionBranch(currentTopic.id, questionId, { status: "dismissed" });
-      void refreshRecommendations(currentTopic.id);
-      void refreshTimeline(currentTopic.id);
+      void refreshTopicTree(currentTopic.id);
+      showQuietToast("已关闭该疑问分支");
     } catch {
       // ignore
     }
@@ -1324,6 +1575,9 @@ export function App() {
       const nextDigest = await generatePaperDigest(targetPaperId, refresh);
       setDigestsByPaper((prev) => ({ ...prev, [targetPaperId]: nextDigest }));
       setDigestExpandedByPaper((prev) => ({ ...prev, [targetPaperId]: {} }));
+      if (currentTopicRef.current) {
+        void refreshTopicTree(currentTopicRef.current.id);
+      }
     } catch (err) {
       if (activePaperRef.current?.id === targetPaperId) {
         setDigestError(err instanceof Error ? err.message : "生成文献精读失败");
@@ -1357,17 +1611,14 @@ export function App() {
         quote_snippet: req.quoteSnippet ?? null,
         direction: req.direction,
       });
-      await Promise.all([
-        refreshRecommendations(currentTopic.id),
-        refreshTimeline(currentTopic.id),
-      ]);
+      await refreshTopicTree(currentTopic.id);
       setDigestExpandedByPaper((prev) => ({
         ...prev,
         [targetPaperId]: { ...(prev[targetPaperId] ?? {}), [req.key]: true },
       }));
       openSidebarForAction();
-      setActiveTab("recommend");
-      showQuietToast("已在推荐栏生成疑问拓展分支");
+      setActiveTab("timeline");
+      showQuietToast("已加入文献树");
     } catch (err) {
       showQuietToast(err instanceof Error ? err.message : "拓展文献失败");
     } finally {
@@ -1412,9 +1663,9 @@ export function App() {
   const handleExpandSelection = async (text: string) => {
     if (!currentTopic || !activePaper) return;
     openSidebarForAction();
-    setActiveTab("recommend");
-    setRecLoading(true);
-    setRecError(null);
+    setActiveTab("timeline");
+    setTreeLoading(true);
+    setTreeError(null);
     try {
       await createQuestionBranch(currentTopic.id, {
         text: buildQuestionTextFromSelection(text),
@@ -1422,14 +1673,11 @@ export function App() {
         quote_snippet: text,
         direction: "both",
       });
-      await Promise.all([
-        refreshRecommendations(currentTopic.id),
-        refreshTimeline(currentTopic.id),
-      ]);
-      showQuietToast("已在推荐栏生成疑问拓展分支");
+      await refreshTopicTree(currentTopic.id);
+      showQuietToast("已加入文献树");
     } catch (err) {
-      setRecError(err instanceof Error ? err.message : "拓展文献失败");
-      setRecLoading(false);
+      setTreeError(err instanceof Error ? err.message : "拓展文献失败");
+      setTreeLoading(false);
     }
   };
 
@@ -1472,11 +1720,9 @@ export function App() {
         quote_snippet: turn.quoteSnippet,
         direction: "both",
       });
-      await Promise.all([
-        refreshRecommendations(currentTopic.id),
-        refreshTimeline(currentTopic.id),
-      ]);
-      setActiveTab("recommend");
+      await refreshTopicTree(currentTopic.id);
+      setActiveTab("timeline");
+      showQuietToast("已加入文献树");
     } catch (err) {
       setAskError(err instanceof Error ? err.message : "生成疑问分支失败");
     } finally {
@@ -1581,6 +1827,63 @@ export function App() {
     );
   }
 
+  // Layer 3: Full-canvas Persistent Growing Literature Tree
+  if (mainView === "tree") {
+    const treeTopicId = topicTree?.topic.id ?? currentTopic?.id ?? null;
+    const canBackToReader = Boolean(
+      activePaper || topicTree?.current_anchor_id,
+    );
+    return (
+      <>
+        <LiteratureTreeView
+          tree={topicTree}
+          loading={treeLoading}
+          errorMessage={treeError}
+          activePaperId={activePaper?.id ?? null}
+          busyPaperId={treeBusyPaperId}
+          busyActionLabel={treeBusyActionLabel}
+          highlightedPaperIds={treeHighlightedIds}
+          favoriteOverrides={favoriteOverrides}
+          onOpenPaper={(paper) => void handleOpenPaper(paper)}
+          onSetAnchor={handleSetAnchor}
+          onExpandNode={handleExpandTreeNode}
+          onHideNode={handleHideTreeNode}
+          onRestoreNode={handleRestoreTreeNode}
+          onToggleFavorite={(paper) => void handleToggleFavorite(paper)}
+          onRefreshTree={() => {
+            if (treeTopicId) void refreshTopicTree(treeTopicId);
+          }}
+          onBackToHome={handleGoHome}
+          onBackToReader={handleBackToReaderFromTree}
+          canBackToReader={canBackToReader}
+        />
+
+        <SettingsModal
+          open={settingsOpen}
+          initialFocus={settingsInitialFocus}
+          authStatus={authStatus}
+          onAuthStatusChange={setAuthStatus}
+          onLogout={handleLogout}
+          onClose={() => setSettingsOpen(false)}
+          onImportNewSeed={handleImportSeed}
+          onWeightsUpdated={() => {
+            if (treeTopicId) void refreshTopicTree(treeTopicId);
+            void refreshHomeOverview();
+          }}
+        />
+
+        {quietToast && (
+          <div
+            role="status"
+            className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-md bg-[#1B1A18] text-[#FAF9F6] text-[12.5px] shadow-[0_6px_20px_rgba(27,26,24,0.16)]"
+          >
+            {quietToast}
+          </div>
+        )}
+      </>
+    );
+  }
+
   if (mainView === "library" && (!currentTopic || !activePaper)) {
     return (
       <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#FAF9F6]">
@@ -1654,6 +1957,7 @@ export function App() {
     );
   }
 
+  // Layer 1: Quiet Study Home
   if (mainView === "home" || !currentTopic || !activePaper) {
     return (
       <>
@@ -1666,6 +1970,7 @@ export function App() {
           onImportSeed={handleImportSeed}
           onOpenPaper={(topicId, paper) => void handleOpenPaperFromHome(topicId, paper)}
           onOpenTopic={(topicId) => void handleOpenTopicFromHome(topicId)}
+          onOpenTopicTree={handleOpenTopicTree}
           onOpenLibrary={handleOpenLibraryFromHome}
           onOpenSettings={() => {
             setSettingsInitialFocus("llm");
@@ -1700,17 +2005,14 @@ export function App() {
     );
   }
 
+  // Layer 2: Focused Digest / Compare Reading Workbench (with quiet 3-tab sidebar)
   const currentStatus: ReadingStatus =
     readingStates[activePaper.id]?.status ?? "reading";
-  const readingStatusMap: Record<string, ReadingStatus> = {};
-  Object.entries(readingStates).forEach(([pid, st]) => {
-    readingStatusMap[pid] = st.status;
-  });
 
   const isAnchor = currentTopic.anchor_paper_id === activePaper.id;
   const currentEntry = navIndex >= 0 ? navStack[navIndex] ?? null : null;
   const previousEntry =
-    mainView !== "reader" && currentEntry?.kind !== "library"
+    mainView === "library" && currentEntry?.kind !== "library"
       ? { title: activePaper.title }
       : navIndex > 0
         ? navStack[navIndex - 1] ?? null
@@ -1724,30 +2026,24 @@ export function App() {
     onSelectTab: (tab: SidebarTabId) => {
       setActiveTab(tab);
       if (tab === "timeline" && currentTopic) {
-        void refreshTimeline(currentTopic.id);
+        void refreshTopicTree(currentTopic.id);
       }
     },
     activePaper,
     currentPage,
-    recommendations,
-    recLoading,
-    recError,
-    readingStatusMap,
-    busyPaperId,
-    onOpenPaper: (paper: Paper, item?: RecommendationItem) =>
-      void handleOpenPaper(paper, item),
-    onSetAnchor: (paper: Paper) => void handleSetAnchor(paper),
-    onToggleFavorite: (paper: Paper) => void handleToggleFavorite(paper),
-    onFeedback: (item: RecommendationItem, action: FeedbackAction) =>
-      void handleFeedback(item, action),
+    topicTree,
+    treeLoading,
+    treeError,
+    busyPaperId: treeBusyPaperId,
+    favoriteOverrides,
+    onOpenPaper: (paper: Paper) => void handleOpenPaper(paper),
+    onSetAnchor: handleSetAnchor,
+    onExpandNode: handleExpandTreeNode,
+    onHideNode: handleHideTreeNode,
     onDismissQuestion: (qid: string) => void handleDismissQuestion(qid),
-    onRefreshRecommendations: () => void refreshRecommendations(currentTopic.id),
-    timeline,
-    timelineLoading,
-    timelineError,
-    isTreeOpen: mainView === "tree",
-    onToggleTreeView: handleToggleTreeView,
-    onRefreshTimeline: () => void refreshTimeline(currentTopic.id),
+    onToggleFavorite: (paper: Paper) => void handleToggleFavorite(paper),
+    onOpenTreeView: () => handleOpenTopicTree(currentTopic.id),
+    onRefreshTree: () => void refreshTopicTree(currentTopic.id),
     translations: translationsByPaper[activePaper.id] ?? [],
     translateLoading,
     translateError,
@@ -1796,6 +2092,7 @@ export function App() {
           setSettingsOpen(true);
         }}
         onToggleCompare={handleToggleCompare}
+        onOpenTreeView={() => handleOpenTopicTree(currentTopic.id)}
         onToggleLibrary={handleToggleLibrary}
         onToggleFavorite={(paper) => void handleToggleFavorite(paper)}
         onChangeStatus={(status) => void handleChangeStatus(status)}
@@ -1814,7 +2111,7 @@ export function App() {
       />
 
       <div className="relative flex-1 min-h-0 flex overflow-hidden">
-        {/* Primary canvas: Dual-mode Digest/Compare Reader | Quiet Library | Bidirectional Literature Tree */}
+        {/* Primary canvas: Dual-mode Digest/Compare Reader | Quiet Library */}
         <main className="flex-1 min-w-0 h-full min-h-0">
           {mainView === "library" ? (
             <LibraryView
@@ -1823,17 +2120,6 @@ export function App() {
               favoriteOverrides={favoriteOverrides}
               onOpenPaper={(paper) => void handleOpenPaperFromLibrary(paper)}
               onToggleFavorite={(paper) => handleToggleFavorite(paper)}
-              onBackToReader={() => setMainView("reader")}
-            />
-          ) : mainView === "tree" ? (
-            <LiteratureTreeView
-              timeline={timeline}
-              topicId={currentTopic.id}
-              activePaperId={activePaper.id}
-              favoriteOverrides={favoriteOverrides}
-              onOpenPaper={(paper) => void handleOpenPaper(paper)}
-              onSetAnchor={(paper) => void handleSetAnchor(paper)}
-              onToggleFavorite={(paper) => void handleToggleFavorite(paper)}
               onBackToReader={() => setMainView("reader")}
             />
           ) : (
@@ -1908,7 +2194,7 @@ export function App() {
           )}
         </main>
 
-        {/* Quiet docked sidebar in default digest/tree view (~32% width) */}
+        {/* Quiet docked 3-tab sidebar in default digest view (~32% width) */}
         {!isCompareMode && sidebarOpen && mainView !== "library" && (
           <Sidebar {...sidebarProps} />
         )}
@@ -1934,8 +2220,8 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         onImportNewSeed={handleImportSeed}
         onWeightsUpdated={() => {
-          void refreshRecommendations(currentTopic.id);
-          void refreshTimeline(currentTopic.id);
+          void refreshTopicTree(currentTopic.id);
+          void refreshHomeOverview();
         }}
       />
 

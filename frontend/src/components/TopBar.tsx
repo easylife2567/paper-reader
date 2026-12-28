@@ -23,6 +23,7 @@ interface TopBarProps {
   onSelectTopic: (topicId: string) => void;
   onOpenNewSeed: () => void;
   onToggleCompare: () => void;
+  onOpenTreeView: () => void;
   onToggleLibrary: () => void;
   onToggleFavorite: (paper: Paper) => void;
   onChangeStatus: (status: ReadingStatus) => void;
@@ -50,6 +51,7 @@ export function TopBar({
   onSelectTopic,
   onOpenNewSeed,
   onToggleCompare,
+  onOpenTreeView,
   onToggleLibrary,
   onToggleFavorite,
   onChangeStatus,
@@ -231,6 +233,15 @@ export function TopBar({
             <span className="h-3.5 w-px bg-[#E0DCD3]" aria-hidden="true" />
           </>
         )}
+
+        <button
+          type="button"
+          onClick={onOpenTreeView}
+          className="px-2.5 py-1 text-[12.5px] text-[#5C5852] hover:text-[#1B1A18] hover:bg-[#F2EFE8] rounded-md transition-colors"
+          title="打开当前方向的持久文献树"
+        >
+          文献树
+        </button>
 
         <button
           type="button"

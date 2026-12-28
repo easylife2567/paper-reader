@@ -1,170 +1,310 @@
+import { useMemo } from "react";
+
 import {
-  formatAuthors,
   formatQuestionDirection,
-  formatQuestionStatus,
   formatReadingStatus,
-  formatRelationType,
   formatYearVenue,
   isReadStatus,
 } from "../../lib/format";
-import type { Paper, TimelineNode, TopicTimeline } from "../../types/api";
+import type {
+  Paper,
+  ResearchQuestion,
+  TopicTree,
+  TopicTreeNode,
+} from "../../types/api";
 import { FavoriteButton } from "../FavoriteButton";
 
+const MAX_LOCAL_NEIGHBORS = 3;
+
 interface TimelineTabProps {
-  timeline: TopicTimeline | null;
+  tree: TopicTree | null;
   loading: boolean;
   errorMessage: string | null;
   activePaperId: string;
-  isTreeOpen: boolean;
+  busyPaperId: string | null;
+  favoriteOverrides: Record<
+    string,
+    { is_favorite: boolean; favorited_at: string | null }
+  >;
   onOpenPaper: (paper: Paper) => void;
-  onSetAnchor: (paper: Paper) => void;
+  onSetAnchor: (paper: Paper) => Promise<void>;
+  onExpandNode: (paper: Paper, direction: "backward" | "forward") => Promise<void>;
+  onHideNode: (paper: Paper) => Promise<void>;
+  onDismissQuestion: (questionId: string) => void;
   onToggleFavorite: (paper: Paper) => void;
-  onToggleTreeView: () => void;
+  onOpenTreeView: () => void;
   onRefresh: () => void;
 }
 
-function getQuietRoleNote(node: TimelineNode, isAnchor: boolean): string | null {
-  if (isAnchor) return "当前锚点";
-  if (node.relation_type === "survey") return formatRelationType("survey");
-  if (node.relation_type === "co_citation") return formatRelationType("co_citation");
-  if (node.is_arxiv_frontier) return "前沿预印本";
-  return null;
+function resolveFavorite(
+  paper: Paper,
+  overrides: Record<string, { is_favorite: boolean; favorited_at: string | null }>,
+): boolean {
+  const ov = overrides[paper.id];
+  return ov ? ov.is_favorite : Boolean(paper.is_favorite);
 }
 
-function getNodeDescription(node: TimelineNode, isAnchor: boolean): string {
-  const reason = node.reason?.trim();
-  if (reason) return reason;
-  if (isAnchor) return "当前阅读锚点，脉络以此篇为中心向前后展开。";
-  return `${formatRelationType(node.relation_type)}相关文献。`;
+function getQuietReason(node: TopicTreeNode, fallbackDirection: "backward" | "forward" | "question"): string {
+  const text = node.reason?.trim();
+  if (text) return text;
+  if (fallbackDirection === "backward") return "支撑当前研究的前置基础文献。";
+  if (fallbackDirection === "forward") return "延续当前思路的后续演进文献。";
+  return "围绕阅读疑问拓展出的相关文献。";
 }
 
-function TimelineItem({
+function sortLocalNeighbors(nodes: TopicTreeNode[]): TopicTreeNode[] {
+  return [...nodes].sort((a, b) => {
+    const aRead = isReadStatus(a.reading_status) ? 1 : 0;
+    const bRead = isReadStatus(b.reading_status) ? 1 : 0;
+    if (aRead !== bRead) return aRead - bRead;
+    const ya = a.paper.year ?? 0;
+    const yb = b.paper.year ?? 0;
+    return yb - ya;
+  });
+}
+
+function MiniNeighborRow({
   node,
-  isAnchor = false,
-  isActive = false,
+  direction,
+  isCurrentAnchor,
+  isActivePaper,
+  isBusy,
+  isFavorite,
   onOpen,
   onSetAnchor,
   onToggleFavorite,
+  onHide,
 }: {
-  node: TimelineNode;
-  isAnchor?: boolean;
-  isActive?: boolean;
+  node: TopicTreeNode;
+  direction: "backward" | "forward" | "question";
+  isCurrentAnchor: boolean;
+  isActivePaper: boolean;
+  isBusy: boolean;
+  isFavorite: boolean;
   onOpen: () => void;
   onSetAnchor: () => void;
   onToggleFavorite: () => void;
+  onHide?: () => void;
 }) {
-  const read = isReadStatus(node.reading_state?.status);
-  const statusLabel = formatReadingStatus(node.reading_state?.status);
-  const authorsText = formatAuthors(node.paper.authors, 3);
-  const roleNote = getQuietRoleNote(node, isAnchor);
-  const description = getNodeDescription(node, isAnchor);
-
-  const rightStatusText = isActive && !isAnchor ? "正在看" : !isAnchor ? statusLabel : null;
+  const read = isReadStatus(node.reading_status);
+  const statusLabel = formatReadingStatus(node.reading_status);
+  const canHide =
+    Boolean(onHide) &&
+    (node.node_role === "candidate" || node.node_role === "question_leaf");
 
   return (
-    <li className="group relative pl-5 py-2.5">
-      <span
-        className={`absolute left-0 top-[15px] -translate-x-1/2 rounded-full transition-colors ${
-          isAnchor
-            ? "w-2.5 h-2.5 bg-[#1B1A18]"
-            : read
-              ? "w-2 h-2 bg-[#B8B2A7]"
-              : "w-2 h-2 bg-[#FAF9F6] border border-[#8C877E] group-hover:border-[#1B1A18]"
-        }`}
-        aria-hidden="true"
-      />
-
+    <li className="group py-2.5 first:pt-1 last:pb-1">
       <div className="flex items-start justify-between gap-2">
         <button
           type="button"
           onClick={onOpen}
-          className={`text-left leading-[1.45] transition-colors ${
-            isAnchor
-              ? "font-paper-serif text-[14px] font-medium text-[#1B1A18]"
-              : read
-                ? "text-[13px] text-[#8C877E] hover:text-[#4C4943]"
-                : isActive
-                  ? "text-[13px] text-[#1B1A18] font-medium"
-                  : "text-[13px] text-[#2A2825] hover:text-[#1B1A18]"
+          className={`text-left text-[13px] leading-[1.42] transition-colors ${
+            read
+              ? "text-[#8C877E] hover:text-[#4C4943]"
+              : isActivePaper
+                ? "text-[#1B1A18] font-medium"
+                : "text-[#2A2825] hover:text-[#1B1A18]"
           }`}
         >
           {node.paper.title}
         </button>
+
         <div className="flex items-center gap-1 shrink-0 pt-0.5">
-          {rightStatusText && (
+          {(isActivePaper || statusLabel) && (
             <span className="text-[11px] text-[#9B968D]">
-              {rightStatusText}
+              {isActivePaper ? "正在看" : statusLabel}
             </span>
           )}
           <FavoriteButton
-            isFavorite={Boolean(node.paper.is_favorite)}
+            isFavorite={isFavorite}
             onToggle={onToggleFavorite}
             size="sm"
-            hoverReveal={!isAnchor}
+            hoverReveal
           />
         </div>
       </div>
 
-      {authorsText && (
-        <p className="mt-0.5 text-[11.5px] text-[#8C877E] truncate" title={node.paper.authors.join(", ")}>
-          {authorsText}
-        </p>
-      )}
-
       <div className="mt-1 flex items-center justify-between gap-2">
-        <p className="text-[11.5px] text-[#8C877E] tabular-nums">
+        <span className="text-[11.5px] text-[#8C877E] tabular-nums truncate">
           {formatYearVenue(node.paper)}
-          {roleNote ? ` · ${roleNote}` : ""}
-        </p>
+          {node.node_role === "history_anchor" ? " · 历史锚点" : ""}
+        </span>
 
-        {!isAnchor && (
-          <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-2 text-[11.5px] text-[#7A756D] shrink-0">
-            <button
-              type="button"
-              onClick={onOpen}
-              className="hover:text-[#1B1A18] transition-colors"
-            >
-              阅读
-            </button>
-            <button
-              type="button"
-              onClick={onSetAnchor}
-              className="hover:text-[#1B1A18] transition-colors"
-            >
-              设为锚点
-            </button>
-          </div>
-        )}
+        <div
+          className={`flex items-center gap-2 text-[11.5px] text-[#7A756D] shrink-0 transition-opacity ${
+            isBusy
+              ? "opacity-100"
+              : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
+          }`}
+        >
+          {isBusy ? (
+            <span>更新中…</span>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={onOpen}
+                className="text-[#1B1A18] hover:underline underline-offset-4 decoration-[#C7C2B8]"
+              >
+                精读
+              </button>
+              {!isCurrentAnchor && (
+                <button
+                  type="button"
+                  onClick={onSetAnchor}
+                  className="hover:text-[#1B1A18] transition-colors"
+                >
+                  换锚
+                </button>
+              )}
+              {canHide && onHide && (
+                <button
+                  type="button"
+                  onClick={onHide}
+                  className="text-[#9B968D] hover:text-[#8F3A2B] transition-colors"
+                >
+                  跳过
+                </button>
+              )}
+            </>
+          )}
+        </div>
       </div>
 
-      <p className="mt-1 text-[12px] leading-[1.55] text-[#5C5852]">
-        {description}
+      <p className="mt-1 text-[12px] leading-[1.52] text-[#5C5852] line-clamp-2">
+        {getQuietReason(node, direction)}
       </p>
     </li>
   );
 }
 
 export function TimelineTab({
-  timeline,
+  tree,
   loading,
   errorMessage,
   activePaperId,
-  isTreeOpen,
+  busyPaperId,
+  favoriteOverrides,
   onOpenPaper,
   onSetAnchor,
+  onExpandNode,
+  onHideNode,
+  onDismissQuestion,
   onToggleFavorite,
-  onToggleTreeView,
+  onOpenTreeView,
   onRefresh,
 }: TimelineTabProps) {
-  if (loading && !timeline) {
+  const localContext = useMemo(() => {
+    if (!tree) return null;
+    const activeNodes = tree.nodes.filter((n) => n.status === "active");
+    const nodeById = new Map(activeNodes.map((n) => [n.paper_id, n]));
+
+    const anchorNode = tree.current_anchor_id
+      ? nodeById.get(tree.current_anchor_id) ?? null
+      : null;
+    const activeNode = nodeById.get(activePaperId) ?? null;
+    const focusNode = activeNode ?? anchorNode ?? activeNodes[0] ?? null;
+    if (!focusNode) return null;
+
+    const focusId = focusNode.paper_id;
+    const backwardMap = new Map<string, TopicTreeNode>();
+    const forwardMap = new Map<string, TopicTreeNode>();
+
+    for (const edge of tree.edges) {
+      if (edge.relation_type === "question_branch") continue;
+      if (edge.source_paper_id === focusId) {
+        const target = nodeById.get(edge.target_paper_id);
+        if (!target || target.paper_id === focusId) continue;
+        if (edge.relation_type === "forward_advance") {
+          forwardMap.set(target.paper_id, target);
+        } else {
+          backwardMap.set(target.paper_id, target);
+        }
+      } else if (edge.target_paper_id === focusId) {
+        const source = nodeById.get(edge.source_paper_id);
+        if (!source || source.paper_id === focusId) continue;
+        if (edge.relation_type === "forward_advance") {
+          backwardMap.set(source.paper_id, source);
+        } else {
+          forwardMap.set(source.paper_id, source);
+        }
+      }
+    }
+
+    // Supplement with discovered_from_paper_id when edges are sparse
+    for (const n of activeNodes) {
+      if (n.paper_id === focusId || n.node_role === "question_leaf") continue;
+      if (n.discovered_from_paper_id === focusId) {
+        if (n.direction === "backward" && !backwardMap.has(n.paper_id)) {
+          backwardMap.set(n.paper_id, n);
+        } else if (n.direction === "forward" && !forwardMap.has(n.paper_id)) {
+          forwardMap.set(n.paper_id, n);
+        }
+      }
+    }
+
+    // Prevent same node appearing in both lists
+    for (const id of backwardMap.keys()) {
+      forwardMap.delete(id);
+    }
+
+    const allBackward = sortLocalNeighbors(Array.from(backwardMap.values()));
+    const allForward = sortLocalNeighbors(Array.from(forwardMap.values()));
+
+    // Question branches: open questions attached to focus paper first, then rest of topic
+    const questionBranches: Array<{
+      question: ResearchQuestion;
+      nodes: TopicTreeNode[];
+    }> = [];
+
+    const openQuestions = tree.questions.filter((q) => q.status !== "dismissed");
+    const sortedQuestions = [...openQuestions].sort((a, b) => {
+      const aMatch = a.anchor_paper_id === focusId ? 0 : 1;
+      const bMatch = b.anchor_paper_id === focusId ? 0 : 1;
+      return aMatch - bMatch;
+    });
+
+    for (const q of sortedQuestions) {
+      const qNodeMap = new Map<string, TopicTreeNode>();
+      for (const n of activeNodes) {
+        if (n.question_id === q.id && n.paper_id !== focusId) {
+          qNodeMap.set(n.paper_id, n);
+        }
+      }
+      for (const e of tree.edges) {
+        if (e.question_id === q.id) {
+          const target = nodeById.get(e.target_paper_id);
+          if (target && target.paper_id !== focusId) {
+            qNodeMap.set(target.paper_id, target);
+          }
+        }
+      }
+      questionBranches.push({
+        question: q,
+        nodes: Array.from(qNodeMap.values()).slice(0, MAX_LOCAL_NEIGHBORS),
+      });
+    }
+
+    return {
+      focusNode,
+      anchorNode,
+      backward: allBackward.slice(0, MAX_LOCAL_NEIGHBORS),
+      totalBackward: allBackward.length,
+      forward: allForward.slice(0, MAX_LOCAL_NEIGHBORS),
+      totalForward: allForward.length,
+      questionBranches,
+    };
+  }, [tree, activePaperId]);
+
+  if (loading && !tree) {
     return (
       <div className="py-12 text-center text-[13px] text-[#8C877E]">
-        正在加载文献脉络…
+        正在加载局部脉络…
       </div>
     );
   }
 
-  if (errorMessage && !timeline) {
+  if (errorMessage && !tree) {
     return (
       <div className="py-10 space-y-3">
         <p className="text-[13px] text-[#8F3A2B]">{errorMessage}</p>
@@ -179,209 +319,248 @@ export function TimelineTab({
     );
   }
 
-  if (!timeline || !timeline.anchor) {
-    return (
-      <p className="py-10 text-[13px] text-[#9B968D]">暂无脉络节点</p>
-    );
+  if (!tree || !localContext) {
+    return <p className="py-10 text-[13px] text-[#9B968D]">暂无脉络节点</p>;
   }
 
-  const readCount =
-    (timeline.status_counts?.mastered ?? 0) + (timeline.status_counts?.skimmed ?? 0);
-  const totalCount =
-    timeline.citation_stats?.total_papers ??
-    1 + timeline.backward.length + timeline.forward.length;
+  const {
+    focusNode,
+    anchorNode,
+    backward,
+    totalBackward,
+    forward,
+    totalForward,
+    questionBranches,
+  } = localContext;
+
+  const anchorTotal =
+    (tree.current_anchor_id ? 1 : 0) + tree.stats.history_anchor_count;
+  const focusIsAnchor = focusNode.paper_id === tree.current_anchor_id;
+  const isExpandingFocus = busyPaperId === focusNode.paper_id;
 
   return (
-    <div className="space-y-5 pb-6">
-      {/* Quiet Chinese summary counts + visual tree toggle */}
-      <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[#ECE9E2]">
-        <span className="text-[11.5px] text-[#9B968D] tabular-nums">
-          共 {totalCount} 篇 · 前置 {timeline.backward.length} · 演进 {timeline.forward.length}
-          {readCount > 0 ? ` · 已读 ${readCount}` : ""}
-          {loading ? " · 更新中…" : ""}
+    <div className="space-y-5 pb-8">
+      {/* Quiet prominent primary entry to the full-canvas persistent literature tree */}
+      <button
+        type="button"
+        onClick={onOpenTreeView}
+        className="group w-full text-left bg-[#F4F1EA] hover:bg-[#EFECE4] border border-[#E2DDD4] hover:border-[#CFC9BE] rounded-lg px-3.5 py-3 transition-colors"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[13.5px] font-medium text-[#1B1A18]">
+            打开持久文献树{" "}
+            <span
+              aria-hidden="true"
+              className="inline-block transition-transform group-hover:translate-x-0.5"
+            >
+              →
+            </span>
+          </span>
+          {loading && (
+            <span className="text-[11px] text-[#8C877E]">同步中…</span>
+          )}
+        </div>
+        <p className="mt-1 text-[11.5px] text-[#7A756D] tabular-nums">
+          共 {tree.stats.total_nodes} 篇 · {anchorTotal} 个锚点
+          {tree.stats.candidate_count > 0
+            ? ` · ${tree.stats.candidate_count} 篇待看`
+            : ""}
+        </p>
+      </button>
+
+      {/* Quiet local focus indicator */}
+      <div className="flex items-center justify-between gap-2 text-[11.5px] text-[#8C877E] pb-2 border-b border-[#ECE9E2]">
+        <span className="truncate">
+          {focusIsAnchor
+            ? "当前锚点周边脉络"
+            : `当前节点周边 · 锚点：${anchorNode?.paper.title ?? "已设定"}`}
         </span>
-        <button
-          type="button"
-          onClick={onToggleTreeView}
-          className={`shrink-0 text-[12px] transition-colors ${
-            isTreeOpen
-              ? "text-[#1B1A18] font-medium underline underline-offset-4 decoration-[#1B1A18]"
-              : "text-[#5C5852] hover:text-[#1B1A18] underline underline-offset-4 decoration-[#D4CFC6]"
-          }`}
-        >
-          {isTreeOpen ? "收起文献树" : "展开文献树"}
-        </button>
+        {!focusIsAnchor && (
+          <button
+            type="button"
+            disabled={isExpandingFocus}
+            onClick={() => void onSetAnchor(focusNode.paper)}
+            className="shrink-0 text-[#4C4943] hover:text-[#1B1A18] underline underline-offset-4 decoration-[#D4CFC6] disabled:opacity-40"
+          >
+            设为锚点
+          </button>
+        )}
       </div>
 
-      <div className="relative pl-1.5">
-        <div
-          className="absolute left-[6px] top-3 bottom-3 w-px bg-[#E2DDD4]"
-          aria-hidden="true"
-        />
-
-        {/* Historical prerequisites */}
-        {timeline.backward.length > 0 && (
-          <div className="mb-3">
-            <p className="pl-5 pb-1 text-[11px] tracking-wide text-[#9B968D]">
-              历史前置（{timeline.backward.length}）
-            </p>
-            <ul>
-              {timeline.backward.map((node) => (
-                <TimelineItem
-                  key={`tl-b-${node.paper.id}`}
-                  node={node}
-                  isActive={node.paper.id === activePaperId}
-                  onOpen={() => onOpenPaper(node.paper)}
-                  onSetAnchor={() => onSetAnchor(node.paper)}
-                  onToggleFavorite={() => onToggleFavorite(node.paper)}
-                />
-              ))}
-            </ul>
-          </div>
-        )}
-
-        {/* Current Anchor */}
-        <div className="my-2">
-          <ul>
-            <TimelineItem
-              node={timeline.anchor}
-              isAnchor
-              isActive={timeline.anchor.paper.id === activePaperId}
-              onOpen={() => onOpenPaper(timeline.anchor!.paper)}
-              onSetAnchor={() => onSetAnchor(timeline.anchor!.paper)}
-              onToggleFavorite={() => onToggleFavorite(timeline.anchor!.paper)}
-            />
-          </ul>
+      {/* ← 前置 */}
+      <section aria-label="前置脉络">
+        <div className="flex items-center justify-between gap-2 mb-1.5">
+          <h3 className="text-[11.5px] tracking-wide text-[#8C877E]">
+            ← 前置{totalBackward > 0 ? `（${totalBackward}）` : ""}
+          </h3>
+          {!focusNode.root_reached ? (
+            <button
+              type="button"
+              disabled={isExpandingFocus}
+              onClick={() => void onExpandNode(focusNode.paper, "backward")}
+              className="text-[11.5px] text-[#7A756D] hover:text-[#1B1A18] transition-colors disabled:opacity-40"
+            >
+              {isExpandingFocus ? "生长中…" : "继续溯源"}
+            </button>
+          ) : (
+            <span className="text-[11px] text-[#A39E95]">已达根基</span>
+          )}
         </div>
 
-        {/* Forward advances */}
-        {timeline.forward.length > 0 && (
-          <div className="mt-3">
-            <p className="pl-5 pb-1 text-[11px] tracking-wide text-[#9B968D]">
-              前沿演进（{timeline.forward.length}）
-            </p>
-            <ul>
-              {timeline.forward.map((node) => (
-                <TimelineItem
-                  key={`tl-f-${node.paper.id}`}
+        {backward.length > 0 ? (
+          <>
+            <ul className="divide-y divide-[#F0EDE6]">
+              {backward.map((node) => (
+                <MiniNeighborRow
+                  key={`mini-b-${node.paper_id}`}
                   node={node}
-                  isActive={node.paper.id === activePaperId}
+                  direction="backward"
+                  isCurrentAnchor={node.paper_id === tree.current_anchor_id}
+                  isActivePaper={node.paper_id === activePaperId}
+                  isBusy={busyPaperId === node.paper_id}
+                  isFavorite={resolveFavorite(node.paper, favoriteOverrides)}
                   onOpen={() => onOpenPaper(node.paper)}
-                  onSetAnchor={() => onSetAnchor(node.paper)}
+                  onSetAnchor={() => void onSetAnchor(node.paper)}
                   onToggleFavorite={() => onToggleFavorite(node.paper)}
+                  onHide={() => void onHideNode(node.paper)}
                 />
               ))}
             </ul>
-          </div>
-        )}
-      </div>
-
-      {timeline.backward.length === 0 && timeline.forward.length === 0 && (
-        <p className="pl-6 text-[12px] text-[#A39E95]">
-          当前锚点暂未关联前后引文，可尝试切换锚点或通过划选拓展文献。
-        </p>
-      )}
-
-      {/* Question branches attached to anchor */}
-      {timeline.question_branches.length > 0 && (
-        <div className="pt-4 border-t border-[#ECE9E2] space-y-5">
-          <p className="text-[11px] tracking-wide text-[#9B968D]">
-            疑问拓展分支（{timeline.question_branches.length}）
+            {totalBackward > MAX_LOCAL_NEIGHBORS && (
+              <button
+                type="button"
+                onClick={onOpenTreeView}
+                className="mt-1.5 text-[11.5px] text-[#7A756D] hover:text-[#1B1A18] transition-colors"
+              >
+                还有 {totalBackward - MAX_LOCAL_NEIGHBORS} 篇前置，在文献树中查看 →
+              </button>
+            )}
+          </>
+        ) : (
+          <p className="py-2 text-[12px] text-[#A39E95]">
+            {focusNode.root_reached
+              ? "已达根基，暂无更早相关文献。"
+              : "暂未展开前置文献，可点击「继续溯源」按需生长。"}
           </p>
-          {timeline.question_branches.map((branch) => {
-            const dirLabel = formatQuestionDirection(branch.question.direction);
-            const qStatusLabel =
-              branch.question.status !== "open"
-                ? formatQuestionStatus(branch.question.status)
-                : null;
+        )}
+      </section>
+
+      {/* → 演进 */}
+      <section aria-label="演进脉络" className="pt-3 border-t border-[#ECE9E2]">
+        <div className="flex items-center justify-between gap-2 mb-1.5">
+          <h3 className="text-[11.5px] tracking-wide text-[#8C877E]">
+            → 演进{totalForward > 0 ? `（${totalForward}）` : ""}
+          </h3>
+          {!focusNode.frontier_reached ? (
+            <button
+              type="button"
+              disabled={isExpandingFocus}
+              onClick={() => void onExpandNode(focusNode.paper, "forward")}
+              className="text-[11.5px] text-[#7A756D] hover:text-[#1B1A18] transition-colors disabled:opacity-40"
+            >
+              {isExpandingFocus ? "生长中…" : "继续演进"}
+            </button>
+          ) : (
+            <span className="text-[11px] text-[#A39E95]">暂无更新</span>
+          )}
+        </div>
+
+        {forward.length > 0 ? (
+          <>
+            <ul className="divide-y divide-[#F0EDE6]">
+              {forward.map((node) => (
+                <MiniNeighborRow
+                  key={`mini-f-${node.paper_id}`}
+                  node={node}
+                  direction="forward"
+                  isCurrentAnchor={node.paper_id === tree.current_anchor_id}
+                  isActivePaper={node.paper_id === activePaperId}
+                  isBusy={busyPaperId === node.paper_id}
+                  isFavorite={resolveFavorite(node.paper, favoriteOverrides)}
+                  onOpen={() => onOpenPaper(node.paper)}
+                  onSetAnchor={() => void onSetAnchor(node.paper)}
+                  onToggleFavorite={() => onToggleFavorite(node.paper)}
+                  onHide={() => void onHideNode(node.paper)}
+                />
+              ))}
+            </ul>
+            {totalForward > MAX_LOCAL_NEIGHBORS && (
+              <button
+                type="button"
+                onClick={onOpenTreeView}
+                className="mt-1.5 text-[11.5px] text-[#7A756D] hover:text-[#1B1A18] transition-colors"
+              >
+                还有 {totalForward - MAX_LOCAL_NEIGHBORS} 篇演进，在文献树中查看 →
+              </button>
+            )}
+          </>
+        ) : (
+          <p className="py-2 text-[12px] text-[#A39E95]">
+            {focusNode.frontier_reached
+              ? "已达前沿，暂无更新相关文献。"
+              : "暂未展开演进文献，可点击「继续演进」按需生长。"}
+          </p>
+        )}
+      </section>
+
+      {/* 疑问分支 */}
+      {questionBranches.length > 0 && (
+        <section
+          aria-label="疑问分支"
+          className="pt-4 border-t border-[#ECE9E2] space-y-4"
+        >
+          <h3 className="text-[11.5px] tracking-wide text-[#8C877E]">
+            疑问分支（{questionBranches.length}）
+          </h3>
+
+          {questionBranches.map(({ question, nodes }) => {
+            const dirLabel = formatQuestionDirection(question.direction);
             return (
-              <div key={branch.question.id}>
-                <p className="text-[12px] font-medium text-[#4C4943] leading-[1.45]">
-                  ↳ 疑问：{branch.question.text}
-                </p>
-                {(dirLabel || qStatusLabel) && (
-                  <p className="mt-0.5 pl-3.5 text-[11px] text-[#9B968D]">
-                    {[dirLabel, qStatusLabel].filter(Boolean).join(" · ")}
+              <div key={question.id} className="space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <p className="text-[12px] font-medium text-[#4C4943] leading-[1.45]">
+                    ↳ {question.text}
                   </p>
+                  <button
+                    type="button"
+                    onClick={() => onDismissQuestion(question.id)}
+                    className="shrink-0 text-[11px] text-[#A39E95] hover:text-[#5C5852] transition-colors"
+                    title="关闭该疑问分支"
+                  >
+                    关闭
+                  </button>
+                </div>
+                {dirLabel && (
+                  <p className="pl-3.5 text-[11px] text-[#9B968D]">{dirLabel}</p>
                 )}
-                {branch.nodes.length > 0 ? (
-                  <ul className="mt-2 ml-1.5 pl-3.5 border-l border-[#E6E2DA] space-y-3">
-                    {branch.nodes.map((node) => {
-                      const read = isReadStatus(node.reading_state?.status);
-                      const statusLabel = formatReadingStatus(node.reading_state?.status);
-                      const authorsText = formatAuthors(node.paper.authors, 3);
-                      const isActive = node.paper.id === activePaperId;
-                      return (
-                        <li key={`tl-q-${branch.question.id}-${node.paper.id}`} className="group">
-                          <div className="flex items-start justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => onOpenPaper(node.paper)}
-                              className={`text-left text-[12.5px] leading-[1.45] transition-colors ${
-                                read
-                                  ? "text-[#8C877E] hover:text-[#4C4943]"
-                                  : isActive
-                                    ? "text-[#1B1A18] font-medium"
-                                    : "text-[#2A2825] hover:text-[#1B1A18]"
-                              }`}
-                            >
-                              {node.paper.title}
-                            </button>
-                            <div className="flex items-center gap-1 shrink-0 pt-0.5">
-                              {(isActive || statusLabel) && (
-                                <span className="text-[11px] text-[#9B968D]">
-                                  {isActive ? "正在看" : statusLabel}
-                                </span>
-                              )}
-                              <FavoriteButton
-                                isFavorite={Boolean(node.paper.is_favorite)}
-                                onToggle={() => onToggleFavorite(node.paper)}
-                                size="sm"
-                                hoverReveal
-                              />
-                            </div>
-                          </div>
-                          {authorsText && (
-                            <p
-                              className="mt-0.5 text-[11.5px] text-[#8C877E] truncate"
-                              title={node.paper.authors.join(", ")}
-                            >
-                              {authorsText}
-                            </p>
-                          )}
-                          <div className="mt-0.5 flex items-center justify-between gap-2 text-[11.5px] text-[#8C877E]">
-                            <span className="tabular-nums">{formatYearVenue(node.paper)}</span>
-                            <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-2 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => onOpenPaper(node.paper)}
-                                className="hover:text-[#1B1A18] transition-colors"
-                              >
-                                阅读
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => onSetAnchor(node.paper)}
-                                className="hover:text-[#1B1A18] transition-colors"
-                              >
-                                设为锚点
-                              </button>
-                            </div>
-                          </div>
-                          <p className="mt-1 text-[12px] leading-[1.55] text-[#5C5852]">
-                            {getNodeDescription(node, false)}
-                          </p>
-                        </li>
-                      );
-                    })}
+
+                {nodes.length > 0 ? (
+                  <ul className="ml-1.5 pl-3.5 border-l border-[#E6E2DA] divide-y divide-[#F2EFE8]">
+                    {nodes.map((node) => (
+                      <MiniNeighborRow
+                        key={`mini-q-${question.id}-${node.paper_id}`}
+                        node={node}
+                        direction="question"
+                        isCurrentAnchor={node.paper_id === tree.current_anchor_id}
+                        isActivePaper={node.paper_id === activePaperId}
+                        isBusy={busyPaperId === node.paper_id}
+                        isFavorite={resolveFavorite(node.paper, favoriteOverrides)}
+                        onOpen={() => onOpenPaper(node.paper)}
+                        onSetAnchor={() => void onSetAnchor(node.paper)}
+                        onToggleFavorite={() => onToggleFavorite(node.paper)}
+                        onHide={() => void onHideNode(node.paper)}
+                      />
+                    ))}
                   </ul>
                 ) : (
-                  <p className="mt-1.5 pl-4 text-[12px] text-[#A39E95]">暂无拓展节点</p>
+                  <p className="pl-3.5 text-[12px] text-[#A39E95]">
+                    暂未匹配到新的疑问支线文献
+                  </p>
                 )}
               </div>
             );
           })}
-        </div>
+        </section>
       )}
     </div>
   );

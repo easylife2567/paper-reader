@@ -1064,7 +1064,7 @@ export function DigestView({
             </>
           ) : (
             <span>
-              {readingStatus === "mastered" ? "已精读 · 推荐已同步" : "已略读 · 推荐已同步"}
+              {readingStatus === "mastered" ? "已精读 · 文献树已同步" : "已略读 · 文献树已同步"}
             </span>
           )}
         </div>

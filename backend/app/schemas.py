@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 ReadingStatus = Literal["to_read", "reading", "skimmed", "mastered", "deferred"]
 
@@ -674,7 +674,10 @@ class TreeExpandResponseOut(BaseModel):
 class TreeNodeActionRequest(BaseModel):
     paper_id: str
     action: TreeNodeAction
-    refill: bool = True
+    refill: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("refill", "backfill"),
+    )
 
 
 class TreeNodeActionResponseOut(BaseModel):

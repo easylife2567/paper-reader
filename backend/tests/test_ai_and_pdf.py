@@ -420,3 +420,62 @@ def test_fetch_arxiv_pdf_and_manual_pdf_upload(tmp_path: Path) -> None:
         assert r_good_upload.status_code == 200
         assert r_good_upload.json()["has_pdf"] is True
         assert (settings.pdf_dir / f"{paper_no_arxiv['id']}.pdf").is_file()
+
+
+def test_get_paper_summary_readonly_cache_endpoint(tmp_path: Path) -> None:
+    llm_calls: list[str] = []
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        llm_calls.append(str(request.url))
+        card = {
+            "problem": "长序列注意力计算复杂度过高。",
+            "method": "提出分块在线 softmax 降低显存访问。",
+            "contributions": ["显著减少 HBM 读写", "保持精确注意力结果"],
+            "limitations": ["依赖特定硬件 SRAM 容量"],
+            "prerequisites": ["Transformer 自注意力机制"],
+        }
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(card, ensure_ascii=False)}}]},
+        )
+
+    client, settings, db = _build_test_app(tmp_path, llm_handler=llm_handler)
+    paper = _seed_paper_record(db)
+
+    with client:
+        # 1. Without API key and without cache: returns 200 cached=False and NEVER invokes LLM
+        r_miss = client.get(f"/api/papers/{paper['id']}/summary")
+        assert r_miss.status_code == 200
+        assert r_miss.json() == {"cached": False, "summary": None}
+        assert len(llm_calls) == 0
+
+        # 2. Unknown paper returns 404
+        r_404 = client.get("/api/papers/pap_nonexistent/summary")
+        assert r_404.status_code == 404
+
+        # 3. Generate summary via POST, then clear API key and verify GET returns cached summary without LLM call
+        client.put(
+            "/api/settings/llm",
+            json={
+                "base_url": "https://mock-llm.local/v1",
+                "model": "gpt-4o-mini",
+                "api_key": "sk-mock-cache-test",
+            },
+        )
+        r_gen = client.post(f"/api/papers/{paper['id']}/summary", json={"refresh": False})
+        assert r_gen.status_code == 200
+        assert len(llm_calls) == 1
+        assert (settings.resolved_cache_dir / f"summary_{paper['id']}.json").is_file()
+
+        # Clear key so any accidental LLM call would fail
+        client.put("/api/settings/llm", json={"clear_api_key": True})
+
+        r_hit = client.get(f"/api/papers/{paper['id']}/summary")
+        assert r_hit.status_code == 200
+        hit_body = r_hit.json()
+        assert hit_body["cached"] is True
+        assert hit_body["summary"] is not None
+        assert hit_body["summary"]["paper_id"] == paper["id"]
+        assert hit_body["summary"]["cached"] is True
+        assert "分块在线 softmax" in hit_body["summary"]["method"]
+        assert len(llm_calls) == 1  # no additional LLM call on GET

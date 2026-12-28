@@ -104,7 +104,7 @@ async def import_seed_paper(
     if external_seed is None:
         if not pdf_bytes:
             raise LookupError("未能从 OpenAlex 或 arXiv 找到该论文，请检查输入的 arXiv ID / DOI")
-        fallback_title = hint_title or (Path(pdf_filename).stem if pdf_filename else "Untitled Seed Paper")
+        fallback_title = hint_title or (Path(pdf_filename).stem if pdf_filename else "未命名种子论文")
         seed_record: dict[str, Any] = {
             "title": fallback_title,
             "authors": [],

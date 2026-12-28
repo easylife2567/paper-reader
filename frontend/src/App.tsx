@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AbstractPaperView } from "./components/AbstractPaperView";
 import { PdfReader } from "./components/PdfReader";
@@ -14,6 +14,7 @@ import {
   createTopic,
   fetchPaperPdfFromArxiv,
   generatePaperSummary,
+  getCachedPaperSummary,
   getPaper,
   getPaperPdfUrl,
   getTopicDetail,
@@ -45,6 +46,20 @@ import type {
 const SIDEBAR_OPEN_KEY = "paperreader.sidebar_open";
 const LAST_TOPIC_KEY = "paperreader.last_topic_id";
 
+interface NavHistoryEntry {
+  topicId: string;
+  paperId: string;
+  title: string;
+  page: number;
+}
+
+interface BrowserNavState extends NavHistoryEntry {
+  __prNav: true;
+  idx: number;
+}
+
+type HistoryMode = "push" | "replace" | "none";
+
 function deriveTopicName(file: File | null, identifier: string): string {
   if (file) {
     return file.name.replace(/\.pdf$/i, "").trim() || "未命名课题";
@@ -60,6 +75,34 @@ function readStoredSidebarOpen(): boolean {
   } catch {
     return true;
   }
+}
+
+function buildNavigationUrl(topicId: string, paperId: string): string {
+  const url = new URL(window.location.href);
+  url.searchParams.set("topic", topicId);
+  url.searchParams.set("paper", paperId);
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+function readUrlNavigationParams(): { topicId: string | null; paperId: string | null } {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const topicId = params.get("topic")?.trim() || null;
+    const paperId = params.get("paper")?.trim() || null;
+    return { topicId, paperId };
+  } catch {
+    return { topicId: null, paperId: null };
+  }
+}
+
+function isBrowserNavState(value: unknown): value is BrowserNavState {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<BrowserNavState>;
+  return (
+    candidate.__prNav === true &&
+    typeof candidate.topicId === "string" &&
+    typeof candidate.paperId === "string"
+  );
 }
 
 export function App() {
@@ -79,9 +122,26 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialFocus, setSettingsInitialFocus] = useState<"llm" | "seed">("llm");
 
-  // Reader navigation state
+  // Reader navigation & reading history stack
+  const [paperStartPage, setPaperStartPage] = useState(1);
   const [currentPage, setCurrentPage] = useState(1);
   const [jumpRequest, setJumpRequest] = useState<{ page: number; seq: number } | null>(null);
+  const [navStack, setNavStack] = useState<NavHistoryEntry[]>([]);
+  const [navIndex, setNavIndex] = useState(-1);
+
+  // Refs to avoid stale closures in popstate / async navigation
+  const currentTopicRef = useRef<TopicSummary | null>(null);
+  const activePaperRef = useRef<Paper | null>(null);
+  const currentPageRef = useRef(1);
+  const readingStatesRef = useRef<Record<string, ReadingState>>({});
+  const navStackRef = useRef<NavHistoryEntry[]>([]);
+  const navIndexRef = useRef(-1);
+  const navSeqRef = useRef(0);
+
+  currentTopicRef.current = currentTopic;
+  activePaperRef.current = activePaper;
+  currentPageRef.current = currentPage;
+  readingStatesRef.current = readingStates;
 
   // Recommendations & timeline
   const [recommendations, setRecommendations] = useState<TopicRecommendations | null>(null);
@@ -95,9 +155,15 @@ export function App() {
   const [timelineLoading, setTimelineLoading] = useState(false);
   const [timelineError, setTimelineError] = useState<string | null>(null);
 
-  // Per-paper AI states (cached in memory across paper switches in current session)
-  const [summariesByPaper, setSummariesByPaper] = useState<Record<string, PaperSummaryCard>>({});
-  const [summaryLoading, setSummaryLoading] = useState(false);
+  // Per-paper AI states (cached in memory across tab/paper switches; summary also synced from disk cache)
+  const [summariesByPaper, setSummariesByPaper] = useState<
+    Record<string, PaperSummaryCard | null>
+  >({});
+  const summariesByPaperRef = useRef<Record<string, PaperSummaryCard | null>>({});
+  summariesByPaperRef.current = summariesByPaper;
+
+  const [summaryCheckingPaperId, setSummaryCheckingPaperId] = useState<string | null>(null);
+  const [summaryLoadingPaperId, setSummaryLoadingPaperId] = useState<string | null>(null);
   const [summaryError, setSummaryError] = useState<string | null>(null);
 
   const [translationsByPaper, setTranslationsByPaper] = useState<
@@ -120,6 +186,124 @@ export function App() {
       // ignore storage failure
     }
   };
+
+  const commitNavState = useCallback((nextStack: NavHistoryEntry[], nextIndex: number) => {
+    navStackRef.current = nextStack;
+    navIndexRef.current = nextIndex;
+    setNavStack(nextStack);
+    setNavIndex(nextIndex);
+  }, []);
+
+  const syncCurrentHistoryPage = useCallback((page: number) => {
+    const idx = navIndexRef.current;
+    const stack = navStackRef.current;
+    if (idx < 0 || idx >= stack.length) return;
+    const current = stack[idx];
+    if (current.page === page) return;
+
+    const updatedEntry: NavHistoryEntry = { ...current, page };
+    const nextStack = stack.slice();
+    nextStack[idx] = updatedEntry;
+    navStackRef.current = nextStack;
+    setNavStack(nextStack);
+
+    try {
+      const state: BrowserNavState = {
+        __prNav: true,
+        idx,
+        ...updatedEntry,
+      };
+      window.history.replaceState(
+        state,
+        "",
+        buildNavigationUrl(updatedEntry.topicId, updatedEntry.paperId),
+      );
+    } catch {
+      // ignore History API restriction
+    }
+  }, []);
+
+  const recordNavigation = useCallback(
+    (entry: NavHistoryEntry, mode: HistoryMode) => {
+      if (mode === "none") return;
+
+      const curIdx = navIndexRef.current;
+      const curStack = navStackRef.current;
+
+      if (mode === "replace" || curIdx < 0 || curStack.length === 0) {
+        const nextStack = [entry];
+        commitNavState(nextStack, 0);
+        try {
+          const state: BrowserNavState = { __prNav: true, idx: 0, ...entry };
+          window.history.replaceState(
+            state,
+            "",
+            buildNavigationUrl(entry.topicId, entry.paperId),
+          );
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      // Same topic + same paper -> update in place without pushing a duplicate entry
+      const currentEntry = curStack[curIdx];
+      if (
+        currentEntry &&
+        currentEntry.topicId === entry.topicId &&
+        currentEntry.paperId === entry.paperId
+      ) {
+        const updated = { ...currentEntry, title: entry.title, page: entry.page };
+        const nextStack = curStack.slice();
+        nextStack[curIdx] = updated;
+        commitNavState(nextStack, curIdx);
+        try {
+          const state: BrowserNavState = { __prNav: true, idx: curIdx, ...updated };
+          window.history.replaceState(
+            state,
+            "",
+            buildNavigationUrl(updated.topicId, updated.paperId),
+          );
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      // Persist the outgoing paper's latest page into its history slot before pushing
+      const baseStack = curStack.slice(0, curIdx + 1);
+      if (baseStack[curIdx]) {
+        const latestPage = Math.max(1, currentPageRef.current);
+        const flushed: NavHistoryEntry = { ...baseStack[curIdx], page: latestPage };
+        baseStack[curIdx] = flushed;
+        try {
+          const prevState: BrowserNavState = { __prNav: true, idx: curIdx, ...flushed };
+          window.history.replaceState(
+            prevState,
+            "",
+            buildNavigationUrl(flushed.topicId, flushed.paperId),
+          );
+        } catch {
+          // ignore
+        }
+      }
+
+      const nextStack = [...baseStack, entry];
+      const nextIdx = nextStack.length - 1;
+      commitNavState(nextStack, nextIdx);
+      try {
+        const nextState: BrowserNavState = { __prNav: true, idx: nextIdx, ...entry };
+        window.history.pushState(
+          nextState,
+          "",
+          buildNavigationUrl(entry.topicId, entry.paperId),
+        );
+      } catch {
+        // ignore
+      }
+    },
+    [commitNavState],
+  );
 
   const refreshRecommendations = useCallback(async (topicId: string) => {
     setRecLoading(true);
@@ -148,8 +332,21 @@ export function App() {
   }, []);
 
   const loadTopicWorkspace = useCallback(
-    async (topicId: string, preferredPaper?: Paper | null) => {
+    async (
+      topicId: string,
+      preferredPaper?: Paper | null,
+      options?: {
+        historyMode?: HistoryMode;
+        restorePage?: number;
+        seq?: number;
+      },
+    ) => {
+      const historyMode = options?.historyMode ?? "push";
+      const seq = options?.seq ?? ++navSeqRef.current;
+
       const detail = await getTopicDetail(topicId);
+      if (seq !== navSeqRef.current) return;
+
       const stateMap: Record<string, ReadingState> = {};
       for (const p of detail.papers) {
         if (p.reading_state) {
@@ -166,8 +363,24 @@ export function App() {
 
       const paperToShow = preferredPaper ?? detail.anchor_paper;
       if (paperToShow) {
+        const targetPage = Math.max(
+          1,
+          options?.restorePage ?? stateMap[paperToShow.id]?.last_page ?? 1,
+        );
         setActivePaper(paperToShow);
-        setCurrentPage(stateMap[paperToShow.id]?.last_page ?? 1);
+        setPaperStartPage(targetPage);
+        setCurrentPage(targetPage);
+        setJumpRequest(null);
+
+        recordNavigation(
+          {
+            topicId: detail.topic.id,
+            paperId: paperToShow.id,
+            title: paperToShow.title,
+            page: targetPage,
+          },
+          historyMode,
+        );
       } else {
         setActivePaper(null);
       }
@@ -180,10 +393,49 @@ export function App() {
       void refreshRecommendations(detail.topic.id);
       void refreshTimeline(detail.topic.id);
     },
-    [refreshRecommendations, refreshTimeline],
+    [recordNavigation, refreshRecommendations, refreshTimeline],
   );
 
-  // Initial startup flow: jump straight into workspace if an anchored topic exists
+  // Hydrate cached summary from backend read-only endpoint when active paper changes
+  useEffect(() => {
+    const paperId = activePaper?.id;
+    if (!paperId) return;
+
+    setSummaryError(null);
+    if (summariesByPaperRef.current[paperId] !== undefined) {
+      return;
+    }
+
+    let cancelled = false;
+    setSummaryCheckingPaperId(paperId);
+
+    void getCachedPaperSummary(paperId)
+      .then((res) => {
+        setSummariesByPaper((prev) => {
+          if (prev[paperId] && !(res.cached && res.summary)) {
+            return prev;
+          }
+          return {
+            ...prev,
+            [paperId]: res.cached && res.summary ? res.summary : null,
+          };
+        });
+      })
+      .catch(() => {
+        // Read-only cache lookup failure stays quiet
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setSummaryCheckingPaperId((prev) => (prev === paperId ? null : prev));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activePaper?.id]);
+
+  // Initial startup flow: prioritize URL query (?topic=&paper=), then localStorage
   useEffect(() => {
     let cancelled = false;
     const bootstrap = async () => {
@@ -194,15 +446,32 @@ export function App() {
         setTopics(anchoredTopics);
 
         if (anchoredTopics.length > 0) {
+          const { topicId: urlTopicId, paperId: urlPaperId } = readUrlNavigationParams();
           let storedId: string | null = null;
           try {
             storedId = window.localStorage.getItem(LAST_TOPIC_KEY);
           } catch {
             storedId = null;
           }
+
           const initialTopic =
-            anchoredTopics.find((t) => t.id === storedId) ?? anchoredTopics[0];
-          await loadTopicWorkspace(initialTopic.id);
+            (urlTopicId && anchoredTopics.find((t) => t.id === urlTopicId)) ||
+            (storedId && anchoredTopics.find((t) => t.id === storedId)) ||
+            anchoredTopics[0];
+
+          let preferredPaper: Paper | null = null;
+          if (urlPaperId) {
+            try {
+              preferredPaper = await getPaper(urlPaperId);
+            } catch {
+              preferredPaper = null;
+            }
+          }
+          if (cancelled) return;
+
+          await loadTopicWorkspace(initialTopic.id, preferredPaper, {
+            historyMode: "replace",
+          });
         }
       } catch {
         // Fall back to cold-start drop zone
@@ -218,6 +487,135 @@ export function App() {
     };
   }, [loadTopicWorkspace]);
 
+  // Handle browser Back/Forward (and TopBar ← 返回 via history.back()) without pushing new entries
+  useEffect(() => {
+    const handlePopState = (event: PopStateEvent) => {
+      const seq = ++navSeqRef.current;
+
+      let targetTopicId: string | null = null;
+      let targetPaperId: string | null = null;
+      let targetPage: number | undefined;
+      let targetIdx: number | null = null;
+
+      if (isBrowserNavState(event.state)) {
+        targetTopicId = event.state.topicId;
+        targetPaperId = event.state.paperId;
+        targetPage = typeof event.state.page === "number" ? event.state.page : undefined;
+        targetIdx = typeof event.state.idx === "number" ? event.state.idx : null;
+
+        const stack = navStackRef.current;
+        if (
+          targetIdx !== null &&
+          targetIdx >= 0 &&
+          targetIdx < stack.length &&
+          stack[targetIdx].topicId === targetTopicId &&
+          stack[targetIdx].paperId === targetPaperId
+        ) {
+          targetPage = stack[targetIdx].page;
+        }
+      } else {
+        const params = readUrlNavigationParams();
+        targetTopicId = params.topicId;
+        targetPaperId = params.paperId;
+      }
+
+      if (!targetTopicId || !targetPaperId) return;
+
+      const restore = async () => {
+        setSummaryError(null);
+        setTranslateError(null);
+        setAskError(null);
+        setAskDraftQuote(null);
+
+        const sameTopic = currentTopicRef.current?.id === targetTopicId;
+        let resolvedPaper: Paper | null = null;
+        try {
+          resolvedPaper = await getPaper(targetPaperId);
+        } catch {
+          resolvedPaper = null;
+        }
+        if (seq !== navSeqRef.current) return;
+
+        if (sameTopic && resolvedPaper) {
+          const restoredPage = Math.max(
+            1,
+            targetPage ?? readingStatesRef.current[resolvedPaper.id]?.last_page ?? 1,
+          );
+          const samePaper = activePaperRef.current?.id === resolvedPaper.id;
+          setActivePaper(resolvedPaper);
+          setPaperStartPage(restoredPage);
+          setCurrentPage(restoredPage);
+          if (samePaper) {
+            setJumpRequest((prev) => ({ page: restoredPage, seq: (prev?.seq ?? 0) + 1 }));
+          } else {
+            setJumpRequest(null);
+          }
+
+          const curStack = navStackRef.current;
+          const matchesExistingSlot =
+            targetIdx !== null &&
+            targetIdx >= 0 &&
+            targetIdx < curStack.length &&
+            curStack[targetIdx].topicId === targetTopicId &&
+            curStack[targetIdx].paperId === resolvedPaper.id;
+
+          if (matchesExistingSlot && targetIdx !== null) {
+            navIndexRef.current = targetIdx;
+            setNavIndex(targetIdx);
+          } else {
+            const rebuilt: NavHistoryEntry = {
+              topicId: targetTopicId,
+              paperId: resolvedPaper.id,
+              title: resolvedPaper.title,
+              page: restoredPage,
+            };
+            commitNavState([rebuilt], 0);
+          }
+          return;
+        }
+
+        await loadTopicWorkspace(targetTopicId, resolvedPaper, {
+          historyMode: "none",
+          restorePage: targetPage,
+          seq,
+        });
+        if (seq !== navSeqRef.current) return;
+
+        const curStack = navStackRef.current;
+        const matchesExistingSlot =
+          targetIdx !== null &&
+          targetIdx >= 0 &&
+          targetIdx < curStack.length &&
+          curStack[targetIdx].topicId === targetTopicId &&
+          curStack[targetIdx].paperId === targetPaperId;
+
+        if (matchesExistingSlot && targetIdx !== null) {
+          navIndexRef.current = targetIdx;
+          setNavIndex(targetIdx);
+        } else if (resolvedPaper) {
+          const rebuilt: NavHistoryEntry = {
+            topicId: targetTopicId,
+            paperId: resolvedPaper.id,
+            title: resolvedPaper.title,
+            page: Math.max(1, targetPage ?? 1),
+          };
+          commitNavState([rebuilt], 0);
+        }
+      };
+
+      void restore();
+    };
+
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, [commitNavState, loadTopicWorkspace]);
+
+  const handleGoBack = useCallback(() => {
+    if (navIndexRef.current <= 0) return;
+    syncCurrentHistoryPage(Math.max(1, currentPageRef.current));
+    window.history.back();
+  }, [syncCurrentHistoryPage]);
+
   const handleImportSeed = async (payload: {
     file: File | null;
     identifier: string;
@@ -226,6 +624,7 @@ export function App() {
     setSeedError(null);
     setIsImportingSeed(true);
     try {
+      const hadActivePaper = Boolean(activePaperRef.current);
       const topic = await createTopic(
         deriveTopicName(payload.file, payload.identifier),
         payload.goal,
@@ -239,7 +638,9 @@ export function App() {
       const updatedTopics = await listTopics();
       setTopics(updatedTopics.filter((t) => Boolean(t.anchor_paper_id)));
       setActiveTab("recommend");
-      await loadTopicWorkspace(result.topic.id, result.seed_paper);
+      await loadTopicWorkspace(result.topic.id, result.seed_paper, {
+        historyMode: hadActivePaper ? "push" : "replace",
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : "导入失败，请稍后重试";
       setSeedError(message);
@@ -250,19 +651,37 @@ export function App() {
   };
 
   const handleOpenPaper = async (paper: Paper, recItem?: RecommendationItem) => {
+    const seq = ++navSeqRef.current;
     setSummaryError(null);
     setTranslateError(null);
     setAskError(null);
     setAskDraftQuote(null);
     setJumpRequest(null);
 
+    let resolvedPaper = paper;
     try {
-      const latestPaper = await getPaper(paper.id);
-      setActivePaper(latestPaper);
-      setCurrentPage(readingStates[latestPaper.id]?.last_page ?? 1);
+      resolvedPaper = await getPaper(paper.id);
     } catch {
-      setActivePaper(paper);
-      setCurrentPage(readingStates[paper.id]?.last_page ?? 1);
+      resolvedPaper = paper;
+    }
+    if (seq !== navSeqRef.current) return;
+
+    const targetPage = Math.max(1, readingStatesRef.current[resolvedPaper.id]?.last_page ?? 1);
+    setActivePaper(resolvedPaper);
+    setPaperStartPage(targetPage);
+    setCurrentPage(targetPage);
+
+    const topicId = currentTopicRef.current?.id;
+    if (topicId) {
+      recordNavigation(
+        {
+          topicId,
+          paperId: resolvedPaper.id,
+          title: resolvedPaper.title,
+          page: targetPage,
+        },
+        "push",
+      );
     }
 
     if (currentTopic && recItem) {
@@ -279,6 +698,7 @@ export function App() {
   const handlePageChange = useCallback(
     (page: number) => {
       setCurrentPage(page);
+      syncCurrentHistoryPage(page);
       if (!currentTopic || !activePaper) return;
       const prevPage = readingStates[activePaper.id]?.last_page;
       if (prevPage === page) return;
@@ -291,7 +711,7 @@ export function App() {
         })
         .catch(() => {});
     },
-    [currentTopic, activePaper, readingStates],
+    [currentTopic, activePaper, readingStates, syncCurrentHistoryPage],
   );
 
   const handleChangeStatus = async (status: ReadingStatus) => {
@@ -312,16 +732,38 @@ export function App() {
 
   const handleSetAnchor = async (paper: Paper) => {
     if (!currentTopic) return;
+    const seq = ++navSeqRef.current;
+    const prevPaperId = activePaperRef.current?.id;
     setIsSwitchingAnchor(true);
     setRecError(null);
     try {
       const res = await switchTopicAnchor(currentTopic.id, paper.id);
+      if (seq !== navSeqRef.current) return;
+
+      const targetPage =
+        res.anchor_paper.id === prevPaperId
+          ? Math.max(1, currentPageRef.current)
+          : Math.max(1, readingStatesRef.current[res.anchor_paper.id]?.last_page ?? 1);
+
       setCurrentTopic(res.topic);
       setActivePaper(res.anchor_paper);
-      setCurrentPage(readingStates[res.anchor_paper.id]?.last_page ?? 1);
+      if (res.anchor_paper.id !== prevPaperId) {
+        setPaperStartPage(targetPage);
+        setCurrentPage(targetPage);
+        setJumpRequest(null);
+      }
       setRecommendations(res.recommendations);
       setTopics((prev) =>
         prev.map((t) => (t.id === res.topic.id ? res.topic : t)),
+      );
+      recordNavigation(
+        {
+          topicId: res.topic.id,
+          paperId: res.anchor_paper.id,
+          title: res.anchor_paper.title,
+          page: targetPage,
+        },
+        "push",
       );
       void refreshTimeline(currentTopic.id);
     } catch (err) {
@@ -376,44 +818,53 @@ export function App() {
   const handleFetchArxivPdf = async () => {
     if (!activePaper) return;
     const updated = await fetchPaperPdfFromArxiv(activePaper.id);
+    const startPage = Math.max(1, readingStatesRef.current[updated.id]?.last_page ?? 1);
     setActivePaper(updated);
-    setCurrentPage(readingStates[updated.id]?.last_page ?? 1);
+    setPaperStartPage(startPage);
+    setCurrentPage(startPage);
+    setSummariesByPaper((prev) => ({ ...prev, [updated.id]: null }));
   };
 
   const handleUploadPdf = async (file: File) => {
     if (!activePaper) return;
     const updated = await uploadPaperPdf(activePaper.id, file);
     setActivePaper(updated);
+    setPaperStartPage(1);
     setCurrentPage(1);
+    setSummariesByPaper((prev) => ({ ...prev, [updated.id]: null }));
   };
 
   const handleGenerateSummary = async (refresh: boolean) => {
     if (!activePaper) return;
-    setSummaryLoading(true);
+    const targetPaperId = activePaper.id;
+    setSummaryLoadingPaperId(targetPaperId);
     setSummaryError(null);
     try {
-      const card = await generatePaperSummary(activePaper.id, refresh);
-      setSummariesByPaper((prev) => ({ ...prev, [activePaper.id]: card }));
+      const card = await generatePaperSummary(targetPaperId, refresh);
+      setSummariesByPaper((prev) => ({ ...prev, [targetPaperId]: card }));
     } catch (err) {
-      setSummaryError(err instanceof Error ? err.message : "生成总结失败");
+      if (activePaperRef.current?.id === targetPaperId) {
+        setSummaryError(err instanceof Error ? err.message : "生成总结失败");
+      }
     } finally {
-      setSummaryLoading(false);
+      setSummaryLoadingPaperId((prev) => (prev === targetPaperId ? null : prev));
     }
   };
 
   const runTranslate = async (payload: { text?: string; page?: number }) => {
     if (!activePaper) return;
+    const targetPaperId = activePaper.id;
     setTranslateLoading(true);
     setTranslateError(null);
     try {
-      const res = await translatePaper(activePaper.id, payload);
+      const res = await translatePaper(targetPaperId, payload);
       const entry: TranslationEntry = {
         ...res,
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       };
       setTranslationsByPaper((prev) => ({
         ...prev,
-        [activePaper.id]: [entry, ...(prev[activePaper.id] ?? [])].slice(0, 12),
+        [targetPaperId]: [entry, ...(prev[targetPaperId] ?? [])].slice(0, 12),
       }));
     } catch (err) {
       setTranslateError(err instanceof Error ? err.message : "翻译失败");
@@ -459,10 +910,11 @@ export function App() {
 
   const handleSubmitAsk = async (question: string, quoteSnippet: string | null) => {
     if (!activePaper) return;
+    const targetPaperId = activePaper.id;
     setAskLoading(true);
     setAskError(null);
     try {
-      const res = await askPaper(activePaper.id, {
+      const res = await askPaper(targetPaperId, {
         question,
         quote_snippet: quoteSnippet,
       });
@@ -475,7 +927,7 @@ export function App() {
       };
       setAskTurnsByPaper((prev) => ({
         ...prev,
-        [activePaper.id]: [...(prev[activePaper.id] ?? []), turn],
+        [targetPaperId]: [...(prev[targetPaperId] ?? []), turn],
       }));
       setAskDraftQuote(null);
     } catch (err) {
@@ -543,6 +995,7 @@ export function App() {
   });
 
   const isAnchor = currentTopic.anchor_paper_id === activePaper.id;
+  const previousEntry = navIndex > 0 ? navStack[navIndex - 1] ?? null : null;
 
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#FAF9F6]">
@@ -550,12 +1003,16 @@ export function App() {
         topics={topics}
         currentTopic={currentTopic}
         activePaper={activePaper}
+        previousPaper={previousEntry ? { title: previousEntry.title } : null}
         isAnchor={isAnchor}
         readingStatus={currentStatus}
         isUpdatingStatus={isUpdatingStatus}
         isSwitchingAnchor={isSwitchingAnchor}
         sidebarOpen={sidebarOpen}
-        onSelectTopic={(topicId) => void loadTopicWorkspace(topicId)}
+        onGoBack={handleGoBack}
+        onSelectTopic={(topicId) =>
+          void loadTopicWorkspace(topicId, null, { historyMode: "push" })
+        }
         onOpenNewSeed={() => {
           setSettingsInitialFocus("seed");
           setSettingsOpen(true);
@@ -576,7 +1033,7 @@ export function App() {
             <PdfReader
               paperId={activePaper.id}
               pdfUrl={getPaperPdfUrl(activePaper.id)}
-              initialPage={readingStates[activePaper.id]?.last_page ?? 1}
+              initialPage={paperStartPage}
               jumpRequest={jumpRequest}
               readingStatus={currentStatus}
               onPageChange={handlePageChange}
@@ -626,7 +1083,8 @@ export function App() {
             timelineError={timelineError}
             onRefreshTimeline={() => void refreshTimeline(currentTopic.id)}
             summary={summariesByPaper[activePaper.id] ?? null}
-            summaryLoading={summaryLoading}
+            summaryChecking={summaryCheckingPaperId === activePaper.id}
+            summaryLoading={summaryLoadingPaperId === activePaper.id}
             summaryError={summaryError}
             onGenerateSummary={(refresh) => void handleGenerateSummary(refresh)}
             translations={translationsByPaper[activePaper.id] ?? []}

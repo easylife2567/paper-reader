@@ -211,6 +211,11 @@ export interface PaperSummaryCard {
   updated_at: string;
 }
 
+export interface PaperSummaryCacheResponse {
+  cached: boolean;
+  summary: PaperSummaryCard | null;
+}
+
 export interface PaperTranslation {
   paper_id: string;
   source_text: string;

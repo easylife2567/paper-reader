@@ -7,11 +7,13 @@ interface TopBarProps {
   topics: TopicSummary[];
   currentTopic: TopicSummary;
   activePaper: Paper;
+  previousPaper: { title: string } | null;
   isAnchor: boolean;
   readingStatus: ReadingStatus;
   isUpdatingStatus: boolean;
   isSwitchingAnchor: boolean;
   sidebarOpen: boolean;
+  onGoBack: () => void;
   onSelectTopic: (topicId: string) => void;
   onOpenNewSeed: () => void;
   onChangeStatus: (status: ReadingStatus) => void;
@@ -24,11 +26,13 @@ export function TopBar({
   topics,
   currentTopic,
   activePaper,
+  previousPaper,
   isAnchor,
   readingStatus,
   isUpdatingStatus,
   isSwitchingAnchor,
   sidebarOpen,
+  onGoBack,
   onSelectTopic,
   onOpenNewSeed,
   onChangeStatus,
@@ -123,6 +127,21 @@ export function TopBar({
         </div>
 
         <span className="h-3.5 w-px bg-[#E0DCD3] shrink-0" aria-hidden="true" />
+
+        {previousPaper && (
+          <>
+            <button
+              type="button"
+              onClick={onGoBack}
+              title={`返回：${previousPaper.title}`}
+              className="flex items-center gap-1 px-1.5 py-1 text-[12.5px] text-[#5C5852] hover:text-[#1B1A18] hover:bg-[#F2EFE8] rounded-md transition-colors shrink-0"
+            >
+              <span aria-hidden="true">←</span>
+              <span>返回</span>
+            </button>
+            <span className="h-3.5 w-px bg-[#E0DCD3] shrink-0" aria-hidden="true" />
+          </>
+        )}
 
         <div className="flex items-baseline gap-2.5 min-w-0 flex-1">
           <h1

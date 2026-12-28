@@ -4,6 +4,7 @@ import type {
   LLMSettings,
   Paper,
   PaperAskResponse,
+  PaperSummaryCacheResponse,
   PaperSummaryCard,
   PaperTranslation,
   QuestionBranch,
@@ -242,6 +243,14 @@ export async function uploadPaperPdf(paperId: string, file: File): Promise<Paper
     method: "POST",
     body: formData,
   });
+}
+
+export async function getCachedPaperSummary(
+  paperId: string,
+): Promise<PaperSummaryCacheResponse> {
+  return requestJson<PaperSummaryCacheResponse>(
+    `/api/papers/${encodeURIComponent(paperId)}/summary`,
+  );
 }
 
 export async function generatePaperSummary(

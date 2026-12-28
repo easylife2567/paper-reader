@@ -3,6 +3,7 @@ import type { PaperSummaryCard } from "../../types/api";
 
 interface SummaryTabProps {
   summary: PaperSummaryCard | null;
+  checkingCache: boolean;
   loading: boolean;
   errorMessage: string | null;
   onGenerate: (refresh: boolean) => void;
@@ -48,6 +49,7 @@ function SummarySection({
 
 export function SummaryTab({
   summary,
+  checkingCache,
   loading,
   errorMessage,
   onGenerate,
@@ -57,6 +59,14 @@ export function SummaryTab({
     return (
       <div className="py-12 text-center text-[13px] text-[#8C877E]">
         正在提炼论文阅读卡…
+      </div>
+    );
+  }
+
+  if (!summary && checkingCache) {
+    return (
+      <div className="py-12 text-center text-[13px] text-[#9B968D]">
+        正在加载已保存总结…
       </div>
     );
   }

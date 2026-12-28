@@ -45,6 +45,7 @@ interface SidebarProps {
   onRefreshTimeline: () => void;
   // Summary
   summary: PaperSummaryCard | null;
+  summaryChecking: boolean;
   summaryLoading: boolean;
   summaryError: string | null;
   onGenerateSummary: (refresh: boolean) => void;
@@ -88,6 +89,7 @@ export function Sidebar({
   timelineError,
   onRefreshTimeline,
   summary,
+  summaryChecking,
   summaryLoading,
   summaryError,
   onGenerateSummary,
@@ -176,6 +178,7 @@ export function Sidebar({
         {activeTab === "summary" && (
           <SummaryTab
             summary={summary}
+            checkingCache={summaryChecking}
             loading={summaryLoading}
             errorMessage={summaryError}
             onGenerate={onGenerateSummary}

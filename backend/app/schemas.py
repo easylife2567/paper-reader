@@ -327,6 +327,11 @@ class PaperSummaryOut(BaseModel):
     updated_at: str
 
 
+class PaperSummaryCacheOut(BaseModel):
+    cached: bool = False
+    summary: PaperSummaryOut | None = None
+
+
 class PaperTranslateRequest(BaseModel):
     text: str | None = Field(default=None, max_length=12000)
     page: int | None = Field(default=None, ge=1)

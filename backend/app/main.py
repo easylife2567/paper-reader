@@ -25,6 +25,7 @@ from app.schemas import (
     PaperAskRequest,
     PaperOut,
     PaperPageTextOut,
+    PaperSummaryCacheOut,
     PaperSummaryOut,
     PaperSummaryRequest,
     PaperTranslateOut,
@@ -50,6 +51,7 @@ from app.schemas import (
 from app.services.ai_service import (
     ask_paper_question,
     generate_paper_summary,
+    get_cached_paper_summary,
     translate_paper_content,
 )
 from app.services.pdf_service import (
@@ -450,6 +452,21 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/papers/{paper_id}/summary", response_model=PaperSummaryCacheOut)
+    def get_paper_summary(
+        paper_id: str,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        try:
+            return get_cached_paper_summary(
+                db=db,
+                settings=cfg,
+                paper_id=paper_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/papers/{paper_id}/summary", response_model=PaperSummaryOut)
     async def post_paper_summary(

@@ -1,4 +1,9 @@
-import type { Paper, ReadingStatus } from "../types/api";
+import type {
+  Paper,
+  QuestionDirection,
+  QuestionStatus,
+  ReadingStatus,
+} from "../types/api";
 
 export const READING_STATUS_OPTIONS: Array<{
   value: ReadingStatus;
@@ -11,13 +16,82 @@ export const READING_STATUS_OPTIONS: Array<{
   { value: "deferred", label: "暂难" },
 ];
 
+const READING_STATUS_LABEL_MAP: Record<string, string> = {
+  to_read: "想读",
+  reading: "在读",
+  skimmed: "略读",
+  mastered: "精读",
+  deferred: "暂难",
+};
+
+const RELATION_TYPE_LABEL_MAP: Record<string, string> = {
+  anchor: "当前锚点",
+  seed: "种子论文",
+  backward: "历史前置",
+  backward_prereq: "前置基础",
+  forward: "前沿演进",
+  forward_advance: "后续演进",
+  survey: "领域综述",
+  co_citation: "共同引用",
+  question_branch: "疑问拓展",
+};
+
+const QUESTION_DIRECTION_LABEL_MAP: Record<string, string> = {
+  backward: "回溯起源",
+  forward: "追踪进展",
+  both: "双向拓展",
+};
+
+const QUESTION_STATUS_LABEL_MAP: Record<string, string> = {
+  open: "探索中",
+  answered: "已解决",
+  dismissed: "已关闭",
+};
+
+export function formatReadingStatus(
+  status?: ReadingStatus | string | null,
+): string | null {
+  if (!status) return null;
+  return READING_STATUS_LABEL_MAP[status] ?? "未标记";
+}
+
+export function formatRelationType(relationType?: string | null): string {
+  if (!relationType) return "相关文献";
+  return RELATION_TYPE_LABEL_MAP[relationType] ?? "相关文献";
+}
+
+export function formatQuestionDirection(
+  direction?: QuestionDirection | string | null,
+): string | null {
+  if (!direction) return null;
+  return QUESTION_DIRECTION_LABEL_MAP[direction] ?? "定向拓展";
+}
+
+export function formatQuestionStatus(
+  status?: QuestionStatus | string | null,
+): string | null {
+  if (!status) return null;
+  return QUESTION_STATUS_LABEL_MAP[status] ?? null;
+}
+
+export function formatVenue(venue?: string | null): string | null {
+  const trimmed = (venue ?? "").trim();
+  if (!trimmed) return null;
+  const lowered = trimmed.toLowerCase();
+  if (lowered.startsWith("arxiv") || lowered === "corr") {
+    return "arXiv";
+  }
+  return trimmed;
+}
+
 export function formatYearVenue(paper: Pick<Paper, "year" | "venue">): string {
   const parts: string[] = [];
   if (paper.year) {
     parts.push(String(paper.year));
   }
-  if (paper.venue) {
-    parts.push(paper.venue);
+  const venue = formatVenue(paper.venue);
+  if (venue) {
+    parts.push(venue);
   }
   return parts.join(" · ") || "未知出处";
 }

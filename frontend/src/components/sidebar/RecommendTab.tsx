@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import { formatYearVenue, isReadStatus } from "../../lib/format";
+import { formatReadingStatus, formatYearVenue, isReadStatus } from "../../lib/format";
 import type {
   FeedbackAction,
   Paper,
@@ -48,6 +48,7 @@ function RecommendationCard({
   onFeedback,
 }: RecommendationCardProps) {
   const read = isReadStatus(status);
+  const statusLabel = formatReadingStatus(status);
 
   return (
     <li
@@ -73,16 +74,16 @@ function RecommendationCard({
         >
           {item.paper.title}
         </button>
-        {read && (
-          <span className="text-[11px] text-[#A39E95] shrink-0 pt-0.5" title="已读">
-            ✓
+        {read && statusLabel && (
+          <span className="text-[11px] text-[#A39E95] shrink-0 pt-0.5">
+            {statusLabel}
           </span>
         )}
       </div>
 
       <p className="mt-1 text-[12px] text-[#8C877E] tabular-nums">
         {formatYearVenue(item.paper)}
-        {status === "to_read" ? " · 想读" : ""}
+        {!read && statusLabel && status !== "reading" ? ` · ${statusLabel}` : ""}
         {isReadingNow ? " · 正在看" : ""}
       </p>
 

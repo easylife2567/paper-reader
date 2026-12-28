@@ -174,6 +174,28 @@ def _normalize_summary_payload(
     }
 
 
+def get_cached_paper_summary(
+    *,
+    db: Database,
+    settings: Settings,
+    paper_id: str,
+) -> dict[str, Any]:
+    """Read-only lookup for a locally cached paper summary; never invokes the LLM."""
+    _load_paper(db, paper_id)
+    cache_file = summary_cache_path(settings.resolved_cache_dir, paper_id)
+    if cache_file.is_file():
+        try:
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and cached.get("paper_id") == paper_id:
+                return {
+                    "cached": True,
+                    "summary": {**cached, "cached": True},
+                }
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {"cached": False, "summary": None}
+
+
 async def generate_paper_summary(
     *,
     db: Database,

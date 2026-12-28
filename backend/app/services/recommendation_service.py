@@ -499,8 +499,18 @@ def _compute_time_fit(
     return round(max(0.50, 0.82 - age * 0.03), 4), 0.0
 
 
+def _clean_venue_label(venue: str | None) -> str:
+    cleaned = (venue or "").strip()
+    if not cleaned:
+        return ""
+    lowered = cleaned.lower()
+    if lowered.startswith("arxiv") or lowered == "corr":
+        return "arXiv"
+    return cleaned
+
+
 def _venue_year_label(candidate: dict[str, Any]) -> str:
-    venue = (candidate.get("venue") or "").strip()
+    venue = _clean_venue_label(candidate.get("venue"))
     year = candidate.get("year")
     if venue and year:
         if str(year) in venue:
@@ -2205,12 +2215,32 @@ def get_topic_timeline(
             avoid_paper_ids=bwd_ids,
         )
 
-        def _to_timeline_node(item: dict[str, Any], rel_fallback: str) -> dict[str, Any]:
+        def _resolve_timeline_relation(
+            item: dict[str, Any],
+            rels: set[str],
+            rel_fallback: str,
+        ) -> str:
+            if rel_fallback == "backward":
+                if is_survey_paper(item["paper"], rels):
+                    return "survey"
+                if item.get("co_citation_count", 0) >= 2 or "co_citation" in rels:
+                    return "co_citation"
+                return "backward_prereq"
+            if rel_fallback == "forward":
+                return "forward_advance"
+            return rel_fallback
+
+        def _to_timeline_node(
+            item: dict[str, Any],
+            rel_fallback: str,
+            rels_map: dict[str, set[str]] | None = None,
+        ) -> dict[str, Any]:
             pid = item["paper"]["id"]
+            rels = (rels_map or {}).get(pid, set())
             return {
                 "paper": item["paper"],
                 "reading_state": reading_map.get(pid),
-                "relation_type": rel_fallback,
+                "relation_type": _resolve_timeline_relation(item, rels, rel_fallback),
                 "score": item["score"],
                 "reason": item["reason"],
                 "co_citation_count": item["co_citation_count"],
@@ -2218,8 +2248,8 @@ def get_topic_timeline(
                 "frontier_protected": item["frontier_protected"],
             }
 
-        backward_nodes = [_to_timeline_node(it, "backward") for it in bwd_items]
-        forward_nodes = [_to_timeline_node(it, "forward") for it in fwd_items]
+        backward_nodes = [_to_timeline_node(it, "backward", bwd_rels) for it in bwd_items]
+        forward_nodes = [_to_timeline_node(it, "forward", fwd_rels) for it in fwd_items]
 
         q_rows = conn.execute(
             """
@@ -2272,7 +2302,7 @@ def get_topic_timeline(
             "reading_state": reading_map.get(anchor_id),
             "relation_type": "anchor",
             "score": None,
-            "reason": "当前阅读锚点",
+            "reason": "当前阅读锚点，脉络以此篇为中心向前后展开。",
             "co_citation_count": 0,
             "is_arxiv_frontier": False,
             "frontier_protected": False,

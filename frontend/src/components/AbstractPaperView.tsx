@@ -115,7 +115,7 @@ export function AbstractPaperView({
           </div>
 
           <section className="pt-8">
-            <h3 className="text-[12px] tracking-wider text-[#8C877E] uppercase">Abstract</h3>
+            <h3 className="text-[12px] tracking-wider text-[#8C877E]">摘要</h3>
             {paper.abstract ? (
               <p className="mt-3.5 font-paper-serif text-[16.5px] leading-[1.82] text-[#2A2825] whitespace-pre-line">
                 {paper.abstract}

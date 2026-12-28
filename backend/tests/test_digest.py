@@ -14,6 +14,7 @@ from app.llm import LLMClient, LLMSettingsStore
 from app.main import create_app
 from app.services.auth_service import AuthService
 from tests.test_ai_and_pdf import make_multipage_pdf
+from tests.test_figure_extract import make_pdf_with_vector_figures
 
 
 def _build_digest_test_app(
@@ -418,3 +419,218 @@ def test_digest_retries_transient_empty_and_invalidates_on_pdf_upload(tmp_path: 
         r_after = client.get(f"/api/papers/{paper['id']}/digest")
         assert r_after.status_code == 200
         assert r_after.json() == {"cached": False, "digest": None}
+
+
+def test_v2_digest_rich_fields_figure_backfill_and_max_tokens(tmp_path: Path) -> None:
+    captured_requests: list[dict[str, Any]] = []
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append(body)
+        # Deliberately include a forged figure id and wrong url/page to verify server-side backfill
+        payload = {
+            "one_liner": "这篇论文用稀疏路由编码器替代全局稠密注意力，将 64K 长上下文显存占用压低约一半。实验在三类长文本基准上保持接近稠密基线的准确率。",
+            "problem": {
+                "text": "标准自注意力的显存与计算量随长度二次增长，导致长文档推理难以扩展。",
+                "pages": [1],
+            },
+            "innovations": [
+                {
+                    "title": "局部编码与全局稀疏路由解耦",
+                    "detail": "先在局部窗口压缩记忆槽位，再只对高相关槽位执行跨段路由，避免全对全矩阵乘法。",
+                    "vs_prior": "相较滑动窗口注意力保留了跨段长程信息，相较全局注意力把复杂度从二次降为近线性。",
+                    "pages": [1],
+                }
+            ],
+            "intuition": {
+                "text": "大多数长文本依赖只需访问少量关键记忆槽，而非所有历史词元。",
+                "pages": [1],
+            },
+            "method_steps": [
+                {
+                    "title": "压缩记忆缓存",
+                    "detail": "将局部片段汇聚为固定数量的记忆槽，并在路由前做层归一化防坍缩。",
+                    "pages": [1],
+                }
+            ],
+            "experiment_design": {
+                "datasets": "WMT14、PG-19 与 LongBench 长文本基准。",
+                "baselines": "稠密自注意力、滑动窗口注意力与线性循环模型。",
+                "metrics": "准确率（%）、困惑度与峰值显存占用。",
+                "setup": "在相同词元预算和硬件下运行三组随机种子取均值。",
+                "ablation_note": "分别移除记忆缓存与路由归一化以验证两者对长程精度与稳定性的独立贡献。",
+                "pages": [2, 3],
+            },
+            "key_results": [
+                {
+                    "finding": "在 4K 至 64K 长度范围内保持稳定扩展趋势",
+                    "evidence": "长上下文准确率曲线显著优于线性循环基线，且在 64K 下接近稠密注意力上限。",
+                    "pages": [2],
+                }
+            ],
+            "limitations": [
+                {"point": "稀疏路由对超参和归一化较敏感，缺少极短序列收益。", "pages": [3]}
+            ],
+            "takeaways": {
+                "text": "把局部细节与全局检索分层处理，是在受限显存下扩展上下文的实用路径。",
+                "next_focus": "可进一步检验该路由结构在多模态长视频序列中的吞吐表现。",
+            },
+            "figures": [
+                {
+                    "id": "fig_1",
+                    "section": "method",
+                    "explanation": "展示输入编码器、记忆缓存与稀疏路由模块的数据流关系。",
+                    "focus": "重点观察记忆缓存如何把局部特征汇聚后送入稀疏路由块。",
+                    "url": "https://evil.example/fake.png",
+                    "page": 99,
+                },
+                {
+                    "id": "fig_2",
+                    "section": "results",
+                    "explanation": "对比 4K 到 64K 上下文长度下的准确率变化曲线。",
+                    "focus": "关注 32K 之后两条曲线拉开差距的拐点。",
+                },
+                {
+                    "id": "fig_99",
+                    "section": "results",
+                    "explanation": "模型编造的不存在插图，应当被服务端过滤。",
+                    "focus": "无",
+                },
+            ],
+            "prerequisites": [
+                {"concept": "Sparse Attention", "why": "理解稀疏路由如何替代全连接注意力。", "pages": [1]}
+            ],
+            "follow_up_questions": [
+                {"question": "稀疏路由与 KV Cache 压缩结合的效果如何？", "direction": "forward"}
+            ],
+        }
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}}]},
+        )
+
+    client, settings, db = _build_digest_test_app(tmp_path, llm_handler=llm_handler)
+    pdf_path = make_pdf_with_vector_figures(settings.pdf_dir / "rich_paper.pdf")
+    paper = _seed_paper(db, title="Structured Representation Learning", pdf_path=pdf_path)
+
+    with client:
+        client.put(
+            "/api/settings/llm",
+            json={
+                "base_url": "https://mock-llm.local/v1",
+                "model": "gpt-4o-mini",
+                "api_key": "sk-v2-test",
+            },
+        )
+        r = client.post(f"/api/papers/{paper['id']}/digest", json={"refresh": False})
+        assert r.status_code == 200
+        d = r.json()
+
+        # Verify upgraded max_tokens & communication principles in prompt
+        assert len(captured_requests) == 1
+        assert captured_requests[0]["max_tokens"] >= 8192
+        sys_prompt = captured_requests[0]["messages"][0]["content"]
+        assert "先给结论" in sys_prompt
+        assert "delve" in sys_prompt
+        user_prompt = captured_requests[0]["messages"][1]["content"]
+        assert "id=fig_1" in user_prompt
+
+        # Verify rich v2 fields
+        assert len(d["innovations"]) == 1
+        assert d["innovations"][0]["vs_prior"].startswith("相较滑动窗口")
+        assert d["experiment_design"]["datasets"].startswith("WMT14")
+        assert d["experiment_design"]["pages"] == [2, 3]
+        assert "实用路径" in d["takeaways"]["text"]
+        assert "多模态" in d["takeaways"]["next_focus"]
+
+        # Verify figures were matched & server-backfilled (forged fig_99 dropped, fake url/page overwritten)
+        assert [f["id"] for f in d["figures"]] == ["fig_1", "fig_2"]
+        f1 = d["figures"][0]
+        assert f1["url"] == f"/api/papers/{paper['id']}/figures/fig_1"
+        assert f1["page"] == 1
+        assert f1["section"] == "method"
+        assert len(f1["bbox"]) == 4
+        assert f1["page_width"] == 612.0
+        assert f1["page_height"] == 792.0
+        assert "Overall architecture" in f1["caption"]
+
+        # Cached GET preserves all v2 fields including figures
+        r_cached = client.get(f"/api/papers/{paper['id']}/digest")
+        assert r_cached.status_code == 200
+        assert r_cached.json()["cached"] is True
+        assert [f["id"] for f in r_cached.json()["digest"]["figures"]] == ["fig_1", "fig_2"]
+
+
+def test_legacy_v1_digest_cache_remains_compatible(tmp_path: Path) -> None:
+    client, settings, db = _build_digest_test_app(tmp_path)
+    paper = _seed_paper(db, title="Legacy Cached Paper", arxiv_id="2305.00001", pdf_path=None)
+
+    # Write a v1 cache file missing innovations, experiment_design, takeaways, figures
+    legacy_payload = {
+        "paper_id": paper["id"],
+        "source": "full_text",
+        "one_liner": "旧版精简缓存的一句话总结。",
+        "problem": {"text": "旧版问题描述。", "pages": [1]},
+        "intuition": {"text": "旧版核心直觉。", "pages": [2]},
+        "method_steps": [{"title": "旧版步骤", "detail": "旧版细节。", "pages": [3]}],
+        "key_results": [{"finding": "旧版结论", "evidence": "旧版证据", "pages": [5]}],
+        "limitations": [{"point": "旧版局限", "pages": [7]}],
+        "prerequisites": [{"concept": "旧版概念", "why": "基础", "pages": [1]}],
+        "follow_up_questions": [{"question": "旧版问题？", "direction": "both"}],
+        "generated_at": "2026-01-01T00:00:00Z",
+    }
+    cache_file = settings.resolved_cache_dir / f"digest_{paper['id']}.json"
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_text(json.dumps(legacy_payload, ensure_ascii=False), encoding="utf-8")
+
+    with client:
+        r_get = client.get(f"/api/papers/{paper['id']}/digest")
+        assert r_get.status_code == 200
+        body = r_get.json()
+        assert body["cached"] is True
+        d = body["digest"]
+        assert d["one_liner"] == "旧版精简缓存的一句话总结。"
+        assert d["innovations"] == []
+        assert d["experiment_design"] is None
+        assert d["takeaways"] is None
+        assert d["figures"] == []
+
+        r_post = client.post(f"/api/papers/{paper['id']}/digest", json={"refresh": False})
+        assert r_post.status_code == 200
+        assert r_post.json()["cached"] is True
+        assert r_post.json()["figures"] == []
+
+
+def test_abstract_only_digest_has_empty_figures(tmp_path: Path) -> None:
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        payload = {
+            "one_liner": "无 PDF 时基于摘要生成导读。",
+            "problem": {"text": "问题。", "pages": [1]},
+            "innovations": [{"title": "改动", "detail": "说明", "vs_prior": "差异", "pages": [2]}],
+            "experiment_design": {"datasets": "ImageNet", "pages": [4]},
+            "figures": [{"id": "fig_1", "section": "method", "explanation": "编造图"}],
+        }
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": json.dumps(payload, ensure_ascii=False)}}]},
+        )
+
+    client, _settings, db = _build_digest_test_app(tmp_path, llm_handler=llm_handler)
+    paper = _seed_paper(db, title="Abstract Only V2", arxiv_id=None, pdf_path=None)
+
+    with client:
+        client.put(
+            "/api/settings/llm",
+            json={
+                "base_url": "https://mock-llm.local/v1",
+                "model": "gpt-4o-mini",
+                "api_key": "sk-abstract-v2",
+            },
+        )
+        r = client.post(f"/api/papers/{paper['id']}/digest", json={"refresh": False})
+        assert r.status_code == 200
+        d = r.json()
+        assert d["source"] == "abstract_only"
+        assert d["figures"] == []
+        assert d["innovations"][0]["pages"] == []
+        assert d["experiment_design"]["pages"] == []

@@ -395,6 +395,26 @@ class PaperSummaryCacheOut(BaseModel):
 
 
 DigestSource = Literal["full_text", "abstract_only"]
+DigestFigureSection = Literal["problem", "method", "results"]
+
+
+class PaperFigureOut(BaseModel):
+    id: str
+    label: str
+    page: int
+    bbox: list[float] = Field(default_factory=list)
+    page_width: float = 0.0
+    page_height: float = 0.0
+    caption: str = ""
+    filename: str = ""
+    width: int = 0
+    height: int = 0
+    url: str = ""
+
+
+class PaperFiguresResponseOut(BaseModel):
+    paper_id: str
+    figures: list[PaperFigureOut] = Field(default_factory=list)
 
 
 class DigestTextBlockOut(BaseModel):
@@ -402,9 +422,25 @@ class DigestTextBlockOut(BaseModel):
     pages: list[int] = Field(default_factory=list)
 
 
+class DigestInnovationOut(BaseModel):
+    title: str = ""
+    detail: str = ""
+    vs_prior: str = ""
+    pages: list[int] = Field(default_factory=list)
+
+
 class DigestMethodStepOut(BaseModel):
     title: str = ""
     detail: str = ""
+    pages: list[int] = Field(default_factory=list)
+
+
+class DigestExperimentDesignOut(BaseModel):
+    datasets: str = ""
+    baselines: str = ""
+    metrics: str = ""
+    setup: str = ""
+    ablation_note: str = ""
     pages: list[int] = Field(default_factory=list)
 
 
@@ -417,6 +453,25 @@ class DigestKeyResultOut(BaseModel):
 class DigestLimitationOut(BaseModel):
     point: str = ""
     pages: list[int] = Field(default_factory=list)
+
+
+class DigestTakeawaysOut(BaseModel):
+    text: str = ""
+    next_focus: str = ""
+
+
+class DigestFigureOut(BaseModel):
+    id: str = ""
+    label: str = ""
+    page: int = 1
+    section: DigestFigureSection = "method"
+    explanation: str = ""
+    focus: str = ""
+    url: str = ""
+    bbox: list[float] = Field(default_factory=list)
+    page_width: float = 0.0
+    page_height: float = 0.0
+    caption: str = ""
 
 
 class DigestPrerequisiteOut(BaseModel):
@@ -439,10 +494,14 @@ class PaperDigestOut(BaseModel):
     source: DigestSource
     one_liner: str = ""
     problem: DigestTextBlockOut = Field(default_factory=DigestTextBlockOut)
+    innovations: list[DigestInnovationOut] = Field(default_factory=list)
     intuition: DigestTextBlockOut = Field(default_factory=DigestTextBlockOut)
     method_steps: list[DigestMethodStepOut] = Field(default_factory=list)
+    experiment_design: DigestExperimentDesignOut | None = None
     key_results: list[DigestKeyResultOut] = Field(default_factory=list)
     limitations: list[DigestLimitationOut] = Field(default_factory=list)
+    takeaways: DigestTakeawaysOut | None = None
+    figures: list[DigestFigureOut] = Field(default_factory=list)
     prerequisites: list[DigestPrerequisiteOut] = Field(default_factory=list)
     follow_up_questions: list[DigestFollowUpQuestionOut] = Field(default_factory=list)
     generated_at: str

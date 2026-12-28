@@ -11,6 +11,7 @@ import type {
   PaperAskResponse,
   PaperDigest,
   PaperDigestCacheResponse,
+  PaperFiguresResponse,
   PaperNeighborsResponse,
   PaperSummaryCacheResponse,
   PaperSummaryCard,
@@ -373,6 +374,18 @@ export async function generatePaperSummary(
       body: JSON.stringify({ refresh }),
     },
   );
+}
+
+export async function getPaperFigures(
+  paperId: string,
+): Promise<PaperFiguresResponse> {
+  return requestJson<PaperFiguresResponse>(
+    `/api/papers/${encodeURIComponent(paperId)}/figures`,
+  );
+}
+
+export function getPaperFigureUrl(paperId: string, figureId: string): string {
+  return `/api/papers/${encodeURIComponent(paperId)}/figures/${encodeURIComponent(figureId)}`;
 }
 
 export async function getCachedPaperDigest(

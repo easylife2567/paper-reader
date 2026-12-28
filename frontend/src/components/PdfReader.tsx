@@ -15,7 +15,7 @@ import {
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 import { SelectionPopover } from "./SelectionPopover";
-import type { ReadingStatus } from "../types/api";
+import type { PdfHighlightTarget, ReadingStatus } from "../types/api";
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -24,6 +24,7 @@ interface PdfReaderProps {
   pdfUrl: string;
   initialPage: number;
   jumpRequest: { page: number; seq: number } | null;
+  highlightTarget?: PdfHighlightTarget | null;
   readingStatus: ReadingStatus;
   onPageChange: (page: number) => void;
   onMarkStatus: (status: ReadingStatus) => void;
@@ -39,6 +40,7 @@ interface PdfPageCanvasProps {
   estimatedWidth: number;
   estimatedHeight: number;
   highlighted: boolean;
+  highlightBox: PdfHighlightTarget | null;
   onMountElement: (pageNumber: number, el: HTMLDivElement | null) => void;
 }
 
@@ -49,6 +51,7 @@ function PdfPageCanvas({
   estimatedWidth,
   estimatedHeight,
   highlighted,
+  highlightBox,
   onMountElement,
 }: PdfPageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -66,6 +69,13 @@ function PdfPageCanvas({
       height: Math.round(estimatedHeight * scale),
     });
   }, [estimatedWidth, estimatedHeight, scale]);
+
+  // Force immediate rendering when a jump/highlight targets this page
+  useEffect(() => {
+    if (highlighted || highlightBox) {
+      setIsVisible(true);
+    }
+  }, [highlighted, highlightBox]);
 
   useEffect(() => {
     const el = wrapperRef.current;
@@ -169,17 +179,51 @@ function PdfPageCanvas({
     "--scale-factor": scale,
   } as CSSProperties;
 
+  let highlightBoxStyle: CSSProperties | null = null;
+  if (highlightBox?.bbox && highlightBox.bbox.length === 4) {
+    const [x0, y0, x1, y1] = highlightBox.bbox;
+    const sx =
+      highlightBox.pageWidth && highlightBox.pageWidth > 0
+        ? dims.width / highlightBox.pageWidth
+        : scale;
+    const sy =
+      highlightBox.pageHeight && highlightBox.pageHeight > 0
+        ? dims.height / highlightBox.pageHeight
+        : scale;
+    const pad = 4;
+    const left = Math.max(0, x0 * sx - pad);
+    const top = Math.max(0, y0 * sy - pad);
+    const width = Math.max(12, Math.min(dims.width - left, (x1 - x0) * sx + pad * 2));
+    const height = Math.max(12, Math.min(dims.height - top, (y1 - y0) * sy + pad * 2));
+    highlightBoxStyle = {
+      left: `${left}px`,
+      top: `${top}px`,
+      width: `${width}px`,
+      height: `${height}px`,
+    };
+  }
+
   return (
     <div
       ref={wrapperRef}
       data-page-number={pageNumber}
       style={{ width: `${dims.width}px`, height: `${dims.height}px` }}
       className={`relative mx-auto bg-white shadow-[0_1px_4px_rgba(27,26,24,0.06)] transition-shadow duration-500 ${
-        highlighted ? "ring-2 ring-[#8C7B60]/50" : "ring-1 ring-[#E6E2DA]/80"
+        highlighted && !highlightBoxStyle
+          ? "ring-2 ring-[#8C7B60]/50"
+          : "ring-1 ring-[#E6E2DA]/80"
       }`}
     >
       <canvas ref={canvasRef} className="block" />
       <div ref={textLayerRef} style={layerStyle} className="textLayer" />
+      {highlightBox && highlightBoxStyle && (
+        <div
+          key={highlightBox.nonce}
+          style={highlightBoxStyle}
+          aria-hidden="true"
+          className="pdf-figure-highlight-box pointer-events-none absolute z-[4] rounded-[3px] border-2 border-[#8C7B60]/85 bg-[#C7BFA9]/18"
+        />
+      )}
     </div>
   );
 }
@@ -187,12 +231,14 @@ function PdfPageCanvas({
 const MIN_SCALE = 0.65;
 const MAX_SCALE = 2.2;
 const SCALE_STEP = 0.15;
+const HIGHLIGHT_DURATION_MS = 1850;
 
 export function PdfReader({
   paperId,
   pdfUrl,
   initialPage,
   jumpRequest,
+  highlightTarget = null,
   readingStatus,
   onPageChange,
   onMarkStatus,
@@ -203,6 +249,8 @@ export function PdfReader({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pageElementsRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const restoredForPaperRef = useRef<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const lastHighlightNonceRef = useRef<number | null>(null);
 
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
@@ -214,6 +262,7 @@ export function PdfReader({
   const [currentPage, setCurrentPage] = useState(Math.max(1, initialPage));
   const [pageInput, setPageInput] = useState(String(Math.max(1, initialPage)));
   const [highlightedPage, setHighlightedPage] = useState<number | null>(null);
+  const [activeHighlight, setActiveHighlight] = useState<PdfHighlightTarget | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -228,6 +277,14 @@ export function PdfReader({
     [],
   );
 
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
   // Load PDF document when paperId/pdfUrl changes
   useEffect(() => {
     let cancelled = false;
@@ -235,7 +292,10 @@ export function PdfReader({
     setErrorMessage(null);
     setPdfDoc(null);
     setNumPages(0);
+    setActiveHighlight(null);
+    setHighlightedPage(null);
     restoredForPaperRef.current = null;
+    lastHighlightNonceRef.current = null;
     const safeStart = Math.max(1, initialPage);
     setCurrentPage(safeStart);
     setPageInput(String(safeStart));
@@ -293,40 +353,93 @@ export function PdfReader({
     };
   }, [pdfDoc]);
 
-  const scrollToPage = useCallback(
-    (targetPage: number, highlight = false) => {
+  const clearHighlightLater = useCallback((pageNum: number, nonce?: number) => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedPage((prev) => (prev === pageNum ? null : prev));
+      if (nonce !== undefined) {
+        setActiveHighlight((prev) => (prev?.nonce === nonce ? null : prev));
+      } else {
+        setActiveHighlight(null);
+      }
+      highlightTimerRef.current = null;
+    }, HIGHLIGHT_DURATION_MS);
+  }, []);
+
+  const scrollToTarget = useCallback(
+    (
+      targetPage: number,
+      options?: {
+        highlight?: boolean;
+        target?: PdfHighlightTarget;
+      },
+    ) => {
       if (numPages <= 0) return;
       const clamped = Math.max(1, Math.min(numPages, targetPage));
+      const target = options?.target;
+
       const doScroll = () => {
         const el = pageElementsRef.current.get(clamped);
-        if (el) {
-          el.scrollIntoView({ behavior: "smooth", block: "start" });
+        const container = scrollRef.current;
+        if (!el || !container) return false;
+
+        if (target?.bbox && target.bbox.length === 4) {
+          const refH =
+            target.pageHeight && target.pageHeight > 0
+              ? target.pageHeight
+              : baseSize.height;
+          const yRatio = refH > 0 ? Math.max(0, Math.min(1, target.bbox[1] / refH)) : 0;
+          const pageRect = el.getBoundingClientRect();
+          const containerRect = container.getBoundingClientRect();
+          const offsetWithinPage = yRatio * el.clientHeight;
+          const desiredTop =
+            container.scrollTop +
+            (pageRect.top - containerRect.top) +
+            offsetWithinPage -
+            Math.max(36, container.clientHeight * 0.16);
+          container.scrollTo({
+            top: Math.max(0, desiredTop),
+            behavior: "smooth",
+          });
           return true;
         }
-        return false;
+
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+        return true;
       };
+
       if (!doScroll()) {
         window.requestAnimationFrame(() => {
           doScroll();
         });
       }
+
       setCurrentPage(clamped);
       setPageInput(String(clamped));
-      if (highlight) {
+
+      if (target) {
+        const clampedTarget: PdfHighlightTarget = { ...target, page: clamped };
         setHighlightedPage(clamped);
-        window.setTimeout(() => {
-          setHighlightedPage((prev) => (prev === clamped ? null : prev));
-        }, 1600);
+        setActiveHighlight(clampedTarget.bbox?.length === 4 ? clampedTarget : null);
+        clearHighlightLater(clamped, clampedTarget.nonce);
+      } else if (options?.highlight) {
+        setActiveHighlight(null);
+        setHighlightedPage(clamped);
+        clearHighlightLater(clamped);
       }
     },
-    [numPages],
+    [numPages, baseSize.height, clearHighlightLater],
   );
 
-  // Restore saved last_page once document & placeholders are ready
+  // Restore saved last_page once document & placeholders are ready (skip if highlightTarget is taking over)
   useEffect(() => {
     if (!pdfDoc || numPages <= 0) return;
     if (restoredForPaperRef.current === paperId) return;
     restoredForPaperRef.current = paperId;
+
+    if (highlightTarget) return;
 
     const target = Math.max(1, Math.min(numPages, initialPage));
     if (target > 1) {
@@ -337,13 +450,21 @@ export function PdfReader({
         }
       });
     }
-  }, [pdfDoc, numPages, paperId, initialPage]);
+  }, [pdfDoc, numPages, paperId, initialPage, highlightTarget]);
 
-  // Handle external page jump requests (e.g. clicking [p.4] in Ask AI)
+  // Handle external highlightTarget (page + optional bbox pulse)
+  useEffect(() => {
+    if (!highlightTarget || numPages <= 0) return;
+    if (lastHighlightNonceRef.current === highlightTarget.nonce) return;
+    lastHighlightNonceRef.current = highlightTarget.nonce;
+    scrollToTarget(highlightTarget.page, { highlight: true, target: highlightTarget });
+  }, [highlightTarget, numPages, scrollToTarget]);
+
+  // Handle legacy jumpRequest (plain page jump without bbox)
   useEffect(() => {
     if (!jumpRequest || numPages <= 0) return;
-    scrollToPage(jumpRequest.page, true);
-  }, [jumpRequest, numPages, scrollToPage]);
+    scrollToTarget(jumpRequest.page, { highlight: true });
+  }, [jumpRequest, numPages, scrollToTarget]);
 
   // Track current visible page on scroll
   useEffect(() => {
@@ -408,7 +529,7 @@ export function PdfReader({
     event.preventDefault();
     const parsed = Number.parseInt(pageInput.trim(), 10);
     if (!Number.isNaN(parsed)) {
-      scrollToPage(parsed, false);
+      scrollToTarget(parsed, { highlight: false });
     } else {
       setPageInput(String(currentPage));
     }
@@ -453,6 +574,11 @@ export function PdfReader({
               estimatedWidth={baseSize.width}
               estimatedHeight={baseSize.height}
               highlighted={highlightedPage === pageNumber}
+              highlightBox={
+                activeHighlight && activeHighlight.page === pageNumber
+                  ? activeHighlight
+                  : null
+              }
               onMountElement={registerPageElement}
             />
           ))}

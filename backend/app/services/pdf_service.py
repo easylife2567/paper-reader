@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -119,6 +120,9 @@ def invalidate_paper_caches(cache_dir: Path, paper_id: str) -> None:
                 path.unlink()
         except OSError:
             pass
+    figures_dir = cache_dir / "figures" / paper_id
+    if figures_dir.exists():
+        shutil.rmtree(figures_dir, ignore_errors=True)
 
 
 def validate_pdf_bytes(pdf_bytes: bytes) -> int:

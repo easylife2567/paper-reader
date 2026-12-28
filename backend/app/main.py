@@ -36,6 +36,7 @@ from app.schemas import (
     PaperDigestCacheOut,
     PaperDigestOut,
     PaperDigestRequest,
+    PaperFiguresResponseOut,
     PaperNeighborsOut,
     PaperOut,
     PaperPageTextOut,
@@ -71,6 +72,10 @@ from app.services.ai_service import (
 from app.services.digest_service import (
     generate_paper_digest,
     get_cached_paper_digest,
+)
+from app.services.figure_extract import (
+    get_or_extract_paper_figures,
+    resolve_paper_figure_file,
 )
 from app.services.auth_service import (
     SESSION_COOKIE_NAME,
@@ -698,6 +703,47 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except LLMServiceError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/papers/{paper_id}/figures", response_model=PaperFiguresResponseOut)
+    def get_paper_figures(
+        paper_id: str,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        try:
+            return get_or_extract_paper_figures(
+                db=db,
+                settings=cfg,
+                paper_id=paper_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/papers/{paper_id}/figures/{figure_id}")
+    def get_paper_figure_image(
+        paper_id: str,
+        figure_id: str,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+    ) -> FileResponse:
+        try:
+            figure_file = resolve_paper_figure_file(
+                db=db,
+                settings=cfg,
+                paper_id=paper_id,
+                figure_id=figure_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return FileResponse(
+            path=str(figure_file),
+            media_type="image/png",
+            filename=f"{figure_id}.png",
+        )
 
     @app.get("/api/papers/{paper_id}/digest", response_model=PaperDigestCacheOut)
     def get_paper_digest(

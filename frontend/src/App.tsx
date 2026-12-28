@@ -45,6 +45,7 @@ import type {
   LibraryPaperItem,
   Paper,
   PaperDigest,
+  PdfHighlightTarget,
   ReadingState,
   ReadingStatus,
   RecommendationItem,
@@ -166,6 +167,7 @@ export function App() {
   const [paperStartPage, setPaperStartPage] = useState(1);
   const [currentPage, setCurrentPage] = useState(1);
   const [jumpRequest, setJumpRequest] = useState<{ page: number; seq: number } | null>(null);
+  const [highlightTarget, setHighlightTarget] = useState<PdfHighlightTarget | null>(null);
   const [navStack, setNavStack] = useState<NavHistoryEntry[]>([]);
   const [navIndex, setNavIndex] = useState(-1);
 
@@ -532,6 +534,7 @@ export function App() {
         setPaperStartPage(targetPage);
         setCurrentPage(targetPage);
         setJumpRequest(null);
+        setHighlightTarget(null);
 
         recordNavigation(
           {
@@ -825,6 +828,7 @@ export function App() {
             setJumpRequest((prev) => ({ page: restoredPage, seq: (prev?.seq ?? 0) + 1 }));
           } else {
             setJumpRequest(null);
+            setHighlightTarget(null);
           }
 
           const curStack = navStackRef.current;
@@ -958,6 +962,7 @@ export function App() {
     setAskError(null);
     setAskDraftQuote(null);
     setJumpRequest(null);
+    setHighlightTarget(null);
 
     let resolvedPaper = paper;
     try {
@@ -1082,6 +1087,7 @@ export function App() {
         setPaperStartPage(targetPage);
         setCurrentPage(targetPage);
         setJumpRequest(null);
+        setHighlightTarget(null);
       }
       setRecommendations(res.recommendations);
       setTopics((prev) =>
@@ -1343,7 +1349,31 @@ export function App() {
     setCompareSidebarOpen(false);
     setPaperStartPage(safePage);
     setCurrentPage(safePage);
-    setJumpRequest((prev) => ({ page: safePage, seq: (prev?.seq ?? 0) + 1 }));
+    setHighlightTarget((prev) => ({
+      page: safePage,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+  };
+
+  const handleJumpToFigure = (
+    page: number,
+    bbox?: [number, number, number, number],
+    pageWidth?: number,
+    pageHeight?: number,
+  ) => {
+    const safePage = Math.max(1, page);
+    setMainView("reader");
+    setLayoutMode("compare");
+    setCompareSidebarOpen(false);
+    setPaperStartPage(safePage);
+    setCurrentPage(safePage);
+    setHighlightTarget((prev) => ({
+      page: safePage,
+      bbox,
+      pageWidth,
+      pageHeight,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
   };
 
   const handleAuthenticated = (nextStatus: AuthStatus) => {
@@ -1615,6 +1645,7 @@ export function App() {
                       pdfUrl={getPaperPdfUrl(activePaper.id)}
                       initialPage={paperStartPage}
                       jumpRequest={jumpRequest}
+                      highlightTarget={highlightTarget}
                       readingStatus={currentStatus}
                       onPageChange={handlePageChange}
                       onMarkStatus={(status) => void handleChangeStatus(status)}
@@ -1650,6 +1681,7 @@ export function App() {
                   expandedKeys={digestExpandedByPaper[activePaper.id] ?? {}}
                   onGenerate={(refresh) => void handleGenerateDigest(refresh)}
                   onJumpToPage={handleJumpToPage}
+                  onJumpToFigure={handleJumpToFigure}
                   onToggleCompare={handleToggleCompare}
                   onFetchArxivPdf={handleFetchArxivPdf}
                   onUploadPdf={handleUploadPdf}

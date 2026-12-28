@@ -274,15 +274,59 @@ export interface PaperSummaryCacheResponse {
 }
 
 export type DigestSource = "full_text" | "abstract_only";
+export type DigestFigureSection = "problem" | "method" | "results";
+
+export interface PaperFigure {
+  id: string;
+  label: string;
+  page: number;
+  bbox: number[];
+  page_width: number;
+  page_height: number;
+  caption: string;
+  filename: string;
+  width: number;
+  height: number;
+  url: string;
+}
+
+export interface PaperFiguresResponse {
+  paper_id: string;
+  figures: PaperFigure[];
+}
+
+export interface PdfHighlightTarget {
+  page: number;
+  bbox?: [number, number, number, number];
+  pageWidth?: number;
+  pageHeight?: number;
+  nonce: number;
+}
 
 export interface DigestTextBlock {
   text: string;
   pages: number[];
 }
 
+export interface DigestInnovation {
+  title: string;
+  detail: string;
+  vs_prior: string;
+  pages: number[];
+}
+
 export interface DigestMethodStep {
   title: string;
   detail: string;
+  pages: number[];
+}
+
+export interface DigestExperimentDesign {
+  datasets: string;
+  baselines: string;
+  metrics: string;
+  setup: string;
+  ablation_note: string;
   pages: number[];
 }
 
@@ -295,6 +339,25 @@ export interface DigestKeyResult {
 export interface DigestLimitation {
   point: string;
   pages: number[];
+}
+
+export interface DigestTakeaways {
+  text: string;
+  next_focus: string;
+}
+
+export interface DigestFigure {
+  id: string;
+  label: string;
+  page: number;
+  section: DigestFigureSection;
+  explanation: string;
+  focus: string;
+  url: string;
+  bbox: number[];
+  page_width: number;
+  page_height: number;
+  caption: string;
 }
 
 export interface DigestPrerequisite {
@@ -313,10 +376,14 @@ export interface PaperDigest {
   source: DigestSource;
   one_liner: string;
   problem: DigestTextBlock;
+  innovations?: DigestInnovation[];
   intuition: DigestTextBlock;
   method_steps: DigestMethodStep[];
+  experiment_design?: DigestExperimentDesign | null;
   key_results: DigestKeyResult[];
   limitations: DigestLimitation[];
+  takeaways?: DigestTakeaways | null;
+  figures?: DigestFigure[];
   prerequisites: DigestPrerequisite[];
   follow_up_questions: DigestFollowUpQuestion[];
   generated_at: string;

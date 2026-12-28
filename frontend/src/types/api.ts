@@ -5,6 +5,30 @@ export type ReadingStatus =
   | "mastered"
   | "deferred";
 
+export type RecommendationDirection =
+  | "backward"
+  | "forward"
+  | "question_branch";
+
+export type QuestionDirection = "backward" | "forward" | "both";
+export type QuestionStatus = "open" | "answered" | "dismissed";
+
+export type FeedbackAction =
+  | "click"
+  | "to_read"
+  | "accept"
+  | "skip"
+  | "dismiss"
+  | "too_hard"
+  | "already_read";
+
+export type SidebarTabId =
+  | "recommend"
+  | "timeline"
+  | "summary"
+  | "translate"
+  | "ask";
+
 export interface TopicSummary {
   id: string;
   name: string;
@@ -70,4 +94,138 @@ export interface SeedImportResult {
   forward_papers: Paper[];
   used_cache: boolean;
   warnings: string[];
+}
+
+export interface ResearchQuestion {
+  id: string;
+  topic_id: string;
+  anchor_paper_id: string;
+  text: string;
+  quote_snippet: string | null;
+  direction: QuestionDirection | null;
+  status: QuestionStatus;
+  created_at: string;
+}
+
+export interface RecommendationItem {
+  paper: Paper;
+  direction: RecommendationDirection;
+  score: number;
+  score_breakdown: Record<string, unknown>;
+  reason: string;
+  log_id: string | null;
+  question_id: string | null;
+  is_arxiv_frontier: boolean;
+  frontier_protected: boolean;
+  co_citation_count: number;
+}
+
+export interface QuestionBranch {
+  question: ResearchQuestion;
+  recommendations: RecommendationItem[];
+  warnings: string[];
+}
+
+export interface TopicRecommendations {
+  topic_id: string;
+  anchor_paper_id: string | null;
+  anchor_paper: Paper | null;
+  backward: RecommendationItem[];
+  forward: RecommendationItem[];
+  question_branches: QuestionBranch[];
+  warnings: string[];
+}
+
+export interface RecommendationFeedbackResponse {
+  reading_state: ReadingState | null;
+  is_negative: boolean;
+  recommendations: TopicRecommendations | null;
+}
+
+export interface AnchorSwitchResponse {
+  topic: TopicSummary;
+  anchor_paper: Paper;
+  fetched_citations: boolean;
+  citation_stats: CitationStats;
+  recommendations: TopicRecommendations;
+  warnings: string[];
+}
+
+export interface TimelineNode {
+  paper: Paper;
+  reading_state: ReadingState | null;
+  relation_type: string;
+  score: number | null;
+  reason: string | null;
+  co_citation_count: number;
+  is_arxiv_frontier: boolean;
+  frontier_protected: boolean;
+}
+
+export interface TimelineQuestionBranch {
+  question: ResearchQuestion;
+  nodes: TimelineNode[];
+}
+
+export interface TopicTimeline {
+  topic: TopicSummary;
+  anchor: TimelineNode | null;
+  backward: TimelineNode[];
+  forward: TimelineNode[];
+  question_branches: TimelineQuestionBranch[];
+  status_counts: Record<string, number>;
+  citation_stats: CitationStats;
+}
+
+export interface LLMSettings {
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_hint: string | null;
+}
+
+export interface RecommenderWeights {
+  topic_relevance: number;
+  role_match: number;
+  citation_strength: number;
+  venue_weight: number;
+  time_fit: number;
+}
+
+export interface RecommenderSettings {
+  weights: RecommenderWeights;
+  frontier_window_months: number;
+  enable_arxiv_frontier_slot: boolean;
+  default_limit: number;
+  question_branch_limit: number;
+}
+
+export interface PaperSummaryCard {
+  paper_id: string;
+  problem: string;
+  method: string;
+  contributions: string[];
+  limitations: string[];
+  prerequisites: string[];
+  cached: boolean;
+  updated_at: string;
+}
+
+export interface PaperTranslation {
+  paper_id: string;
+  source_text: string;
+  translation: string;
+  page: number | null;
+}
+
+export interface PaperAskCitation {
+  page: number;
+  snippet: string;
+}
+
+export interface PaperAskResponse {
+  paper_id: string;
+  question: string;
+  answer: string;
+  citations: PaperAskCitation[];
 }

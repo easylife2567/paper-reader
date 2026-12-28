@@ -289,3 +289,69 @@ class TopicTimelineOut(BaseModel):
     question_branches: list[TimelineQuestionBranchOut] = Field(default_factory=list)
     status_counts: dict[str, int] = Field(default_factory=dict)
     citation_stats: CitationStats
+
+
+class LLMSettingsOut(BaseModel):
+    base_url: str
+    model: str
+    has_api_key: bool
+    api_key_hint: str | None = None
+
+
+class LLMSettingsUpdate(BaseModel):
+    base_url: str | None = Field(default=None, max_length=500)
+    model: str | None = Field(default=None, max_length=200)
+    api_key: str | None = Field(default=None, max_length=500)
+    clear_api_key: bool = False
+
+
+class PaperPageTextOut(BaseModel):
+    paper_id: str
+    page: int
+    page_count: int
+    text: str
+
+
+class PaperSummaryRequest(BaseModel):
+    refresh: bool = False
+
+
+class PaperSummaryOut(BaseModel):
+    paper_id: str
+    problem: str
+    method: str
+    contributions: list[str] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
+    prerequisites: list[str] = Field(default_factory=list)
+    cached: bool = False
+    updated_at: str
+
+
+class PaperTranslateRequest(BaseModel):
+    text: str | None = Field(default=None, max_length=12000)
+    page: int | None = Field(default=None, ge=1)
+
+
+class PaperTranslateOut(BaseModel):
+    paper_id: str
+    source_text: str
+    translation: str
+    page: int | None = None
+
+
+class PaperAskCitationOut(BaseModel):
+    page: int
+    snippet: str
+
+
+class PaperAskRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=1000)
+    quote_snippet: str | None = Field(default=None, max_length=4000)
+    top_k: int = Field(default=4, ge=1, le=6)
+
+
+class PaperAskOut(BaseModel):
+    paper_id: str
+    question: str
+    answer: str
+    citations: list[PaperAskCitationOut] = Field(default_factory=list)

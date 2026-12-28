@@ -14,4 +14,6 @@ __pycache__/
 .env.local
 data/pdfs/
 data/cache/
+data/llm_settings.json
+data/recommender_config.json
 .DS_Store

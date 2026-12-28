@@ -5,19 +5,30 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+import httpx
 
 from app.clients.academic import AcademicAPIError, AcademicClient
 from app.config import Settings, get_settings
 from app.db import Database, new_id, serialize_paper_row, utc_now_iso
+from app.llm import LLMClient, LLMNotConfiguredError, LLMServiceError, LLMSettingsStore
 from app.recommender_config import RecommenderConfigStore
 from app.schemas import (
     AnchorSwitchRequest,
     AnchorSwitchResponse,
     CitationStats,
+    LLMSettingsOut,
+    LLMSettingsUpdate,
+    PaperAskOut,
+    PaperAskRequest,
     PaperOut,
+    PaperPageTextOut,
+    PaperSummaryOut,
+    PaperSummaryRequest,
+    PaperTranslateOut,
+    PaperTranslateRequest,
     QuestionBranchOut,
     ReadingStateOut,
     ReadingStateUpdate,
@@ -35,6 +46,17 @@ from app.schemas import (
     TopicSummary,
     TopicTimelineOut,
     VenueSettingsResponse,
+)
+from app.services.ai_service import (
+    ask_paper_question,
+    generate_paper_summary,
+    translate_paper_content,
+)
+from app.services.pdf_service import (
+    PDFDownloadError,
+    fetch_arxiv_paper_pdf,
+    get_paper_page_text,
+    save_uploaded_paper_pdf,
 )
 from app.services.recommendation_service import (
     create_question_branch,
@@ -69,6 +91,9 @@ def create_app(
     settings: Settings | None = None,
     academic_client: AcademicClient | None = None,
     recommender_config_store: RecommenderConfigStore | None = None,
+    llm_settings_store: LLMSettingsStore | None = None,
+    llm_client: LLMClient | None = None,
+    pdf_download_transport: httpx.AsyncBaseTransport | None = None,
     now_provider: Callable[[], datetime] | None = None,
 ) -> FastAPI:
     app_settings = settings or get_settings()
@@ -80,19 +105,30 @@ def create_app(
     rec_store = recommender_config_store or RecommenderConfigStore(
         app_settings.recommender_config_path
     )
+    llm_store = llm_settings_store or LLMSettingsStore(
+        app_settings.resolved_llm_settings_path
+    )
+    llm = llm_client or LLMClient(
+        llm_store,
+        timeout=max(app_settings.http_timeout_seconds, 45.0),
+    )
     clock = now_provider or (lambda: datetime.now(timezone.utc))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         database.init()
         app_settings.pdf_dir.mkdir(parents=True, exist_ok=True)
+        app_settings.resolved_cache_dir.mkdir(parents=True, exist_ok=True)
         yield
 
-    app = FastAPI(title="PaperReader API", version="0.2.0", lifespan=lifespan)
+    app = FastAPI(title="PaperReader API", version="0.3.0", lifespan=lifespan)
     app.state.settings = app_settings
     app.state.db = database
     app.state.academic_client = client
     app.state.recommender_config = rec_store
+    app.state.llm_settings_store = llm_store
+    app.state.llm_client = llm
+    app.state.pdf_download_transport = pdf_download_transport
     app.state.now_provider = clock
 
     app.add_middleware(
@@ -114,6 +150,15 @@ def create_app(
 
     def get_rec_store() -> RecommenderConfigStore:
         return app.state.recommender_config
+
+    def get_llm_store() -> LLMSettingsStore:
+        return app.state.llm_settings_store
+
+    def get_llm_client() -> LLMClient:
+        return app.state.llm_client
+
+    def get_pdf_transport() -> httpx.AsyncBaseTransport | None:
+        return app.state.pdf_download_transport
 
     def get_now() -> datetime:
         return app.state.now_provider()
@@ -145,6 +190,25 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return updated.to_dict()
+
+    @app.get("/api/settings/llm", response_model=LLMSettingsOut)
+    def get_llm_settings(
+        store: LLMSettingsStore = Depends(get_llm_store),
+    ) -> dict[str, Any]:
+        return store.get().to_public_dict()
+
+    @app.put("/api/settings/llm", response_model=LLMSettingsOut)
+    def update_llm_settings(
+        payload: LLMSettingsUpdate,
+        store: LLMSettingsStore = Depends(get_llm_store),
+    ) -> dict[str, Any]:
+        updated = store.update(
+            base_url=payload.base_url,
+            model=payload.model,
+            api_key=payload.api_key,
+            clear_api_key=payload.clear_api_key,
+        )
+        return updated.to_public_dict()
 
     @app.get("/api/topics", response_model=list[TopicSummary])
     def list_topics(db: Database = Depends(get_db)) -> list[dict[str, Any]]:
@@ -324,6 +388,147 @@ def create_app(
             media_type="application/pdf",
             filename=f"{paper_id}.pdf",
         )
+
+    @app.post("/api/papers/{paper_id}/pdf", response_model=PaperOut)
+    async def upload_paper_pdf(
+        paper_id: str,
+        file: UploadFile = File(...),
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        pdf_bytes = await file.read()
+        try:
+            return save_uploaded_paper_pdf(
+                db=db,
+                settings=cfg,
+                paper_id=paper_id,
+                pdf_bytes=pdf_bytes,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/papers/{paper_id}/fetch-pdf", response_model=PaperOut)
+    async def fetch_paper_pdf_from_arxiv(
+        paper_id: str,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        transport: httpx.AsyncBaseTransport | None = Depends(get_pdf_transport),
+    ) -> dict[str, Any]:
+        try:
+            return await fetch_arxiv_paper_pdf(
+                db=db,
+                settings=cfg,
+                paper_id=paper_id,
+                transport=transport,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PDFDownloadError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/papers/{paper_id}/page-text", response_model=PaperPageTextOut)
+    def fetch_paper_page_text(
+        paper_id: str,
+        page: int = Query(default=1, ge=1),
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        try:
+            return get_paper_page_text(
+                db=db,
+                settings=cfg,
+                paper_id=paper_id,
+                page=page,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/papers/{paper_id}/summary", response_model=PaperSummaryOut)
+    async def post_paper_summary(
+        paper_id: str,
+        payload: PaperSummaryRequest | None = None,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        llm: LLMClient = Depends(get_llm_client),
+    ) -> dict[str, Any]:
+        req = payload or PaperSummaryRequest()
+        try:
+            return await generate_paper_summary(
+                db=db,
+                settings=cfg,
+                llm_client=llm,
+                paper_id=paper_id,
+                refresh=req.refresh,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except LLMNotConfiguredError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LLMServiceError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/papers/{paper_id}/translate", response_model=PaperTranslateOut)
+    async def post_paper_translate(
+        paper_id: str,
+        payload: PaperTranslateRequest,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        llm: LLMClient = Depends(get_llm_client),
+    ) -> dict[str, Any]:
+        try:
+            return await translate_paper_content(
+                db=db,
+                settings=cfg,
+                llm_client=llm,
+                paper_id=paper_id,
+                text=payload.text,
+                page=payload.page,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LLMNotConfiguredError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LLMServiceError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/papers/{paper_id}/ask", response_model=PaperAskOut)
+    async def post_paper_ask(
+        paper_id: str,
+        payload: PaperAskRequest,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        llm: LLMClient = Depends(get_llm_client),
+    ) -> dict[str, Any]:
+        try:
+            return await ask_paper_question(
+                db=db,
+                settings=cfg,
+                llm_client=llm,
+                paper_id=paper_id,
+                question=payload.question,
+                quote_snippet=payload.quote_snippet,
+                top_k=payload.top_k,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LLMNotConfiguredError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LLMServiceError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     @app.put("/api/topics/{topic_id}/papers/{paper_id}/state", response_model=ReadingStateOut)
     def update_reading_state(

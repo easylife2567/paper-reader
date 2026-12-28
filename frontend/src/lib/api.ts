@@ -1,13 +1,28 @@
 import type {
+  AnchorSwitchResponse,
+  FeedbackAction,
+  LLMSettings,
   Paper,
+  PaperAskResponse,
+  PaperSummaryCard,
+  PaperTranslation,
+  QuestionBranch,
+  QuestionDirection,
+  QuestionStatus,
   ReadingState,
   ReadingStatus,
+  RecommendationDirection,
+  RecommendationFeedbackResponse,
+  RecommenderSettings,
+  RecommenderWeights,
   SeedImportResult,
   TopicDetail,
+  TopicRecommendations,
   TopicSummary,
+  TopicTimeline,
 } from "../types/api";
 
-class ApiError extends Error {
+export class ApiError extends Error {
   status: number;
 
   constructor(message: string, status: number) {
@@ -35,6 +50,10 @@ async function requestJson<T>(input: string, init?: RequestInit): Promise<T> {
     throw new ApiError(await parseErrorMessage(resp), resp.status);
   }
   return (await resp.json()) as T;
+}
+
+export async function listTopics(): Promise<TopicSummary[]> {
+  return requestJson<TopicSummary[]>("/api/topics");
 }
 
 export async function createTopic(name: string, goal?: string): Promise<TopicSummary> {
@@ -110,4 +129,190 @@ export async function updateReadingState(
       body: JSON.stringify(patch),
     },
   );
+}
+
+export async function getTopicRecommendations(
+  topicId: string,
+  opts?: { limit?: number; questionLimit?: number; enrichFrontier?: boolean },
+): Promise<TopicRecommendations> {
+  const params = new URLSearchParams();
+  if (opts?.limit) params.set("limit", String(opts.limit));
+  if (opts?.questionLimit) params.set("question_limit", String(opts.questionLimit));
+  if (opts?.enrichFrontier !== undefined) {
+    params.set("enrich_frontier", String(opts.enrichFrontier));
+  }
+  params.set("include_logs", "false");
+  const qs = params.toString();
+  return requestJson<TopicRecommendations>(
+    `/api/topics/${encodeURIComponent(topicId)}/recommendations${qs ? `?${qs}` : ""}`,
+  );
+}
+
+export async function submitRecommendationFeedback(
+  topicId: string,
+  payload: {
+    candidate_paper_id: string;
+    direction: RecommendationDirection;
+    action: FeedbackAction;
+    question_id?: string | null;
+    log_id?: string | null;
+    limit?: number;
+    question_limit?: number;
+  },
+): Promise<RecommendationFeedbackResponse> {
+  return requestJson<RecommendationFeedbackResponse>(
+    `/api/topics/${encodeURIComponent(topicId)}/recommendations/feedback`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function switchTopicAnchor(
+  topicId: string,
+  paperId: string,
+): Promise<AnchorSwitchResponse> {
+  return requestJson<AnchorSwitchResponse>(
+    `/api/topics/${encodeURIComponent(topicId)}/anchor`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paper_id: paperId, fetch_citations: true }),
+    },
+  );
+}
+
+export async function getTopicTimeline(topicId: string): Promise<TopicTimeline> {
+  return requestJson<TopicTimeline>(
+    `/api/topics/${encodeURIComponent(topicId)}/timeline`,
+  );
+}
+
+export async function createQuestionBranch(
+  topicId: string,
+  payload: {
+    text: string;
+    anchor_paper_id?: string | null;
+    quote_snippet?: string | null;
+    direction?: QuestionDirection;
+  },
+): Promise<QuestionBranch> {
+  return requestJson<QuestionBranch>(
+    `/api/topics/${encodeURIComponent(topicId)}/questions`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function updateQuestionBranch(
+  topicId: string,
+  questionId: string,
+  payload: {
+    status?: QuestionStatus;
+    text?: string;
+    direction?: QuestionDirection;
+  },
+): Promise<QuestionBranch> {
+  return requestJson<QuestionBranch>(
+    `/api/topics/${encodeURIComponent(topicId)}/questions/${encodeURIComponent(questionId)}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function fetchPaperPdfFromArxiv(paperId: string): Promise<Paper> {
+  return requestJson<Paper>(
+    `/api/papers/${encodeURIComponent(paperId)}/fetch-pdf`,
+    { method: "POST" },
+  );
+}
+
+export async function uploadPaperPdf(paperId: string, file: File): Promise<Paper> {
+  const formData = new FormData();
+  formData.append("file", file);
+  return requestJson<Paper>(`/api/papers/${encodeURIComponent(paperId)}/pdf`, {
+    method: "POST",
+    body: formData,
+  });
+}
+
+export async function generatePaperSummary(
+  paperId: string,
+  refresh = false,
+): Promise<PaperSummaryCard> {
+  return requestJson<PaperSummaryCard>(
+    `/api/papers/${encodeURIComponent(paperId)}/summary`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh }),
+    },
+  );
+}
+
+export async function translatePaper(
+  paperId: string,
+  payload: { text?: string; page?: number },
+): Promise<PaperTranslation> {
+  return requestJson<PaperTranslation>(
+    `/api/papers/${encodeURIComponent(paperId)}/translate`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function askPaper(
+  paperId: string,
+  payload: { question: string; quote_snippet?: string | null },
+): Promise<PaperAskResponse> {
+  return requestJson<PaperAskResponse>(
+    `/api/papers/${encodeURIComponent(paperId)}/ask`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function getLLMSettings(): Promise<LLMSettings> {
+  return requestJson<LLMSettings>("/api/settings/llm");
+}
+
+export async function updateLLMSettings(payload: {
+  base_url?: string;
+  model?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+}): Promise<LLMSettings> {
+  return requestJson<LLMSettings>("/api/settings/llm", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getRecommenderSettings(): Promise<RecommenderSettings> {
+  return requestJson<RecommenderSettings>("/api/settings/recommender");
+}
+
+export async function updateRecommenderSettings(
+  weights: Partial<RecommenderWeights>,
+): Promise<RecommenderSettings> {
+  return requestJson<RecommenderSettings>("/api/settings/recommender", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ weights }),
+  });
 }

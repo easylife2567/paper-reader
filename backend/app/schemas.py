@@ -406,6 +406,29 @@ class PaperTranslateOut(BaseModel):
     page: int | None = None
 
 
+BilingualExportMode = Literal["side_by_side", "translated_only"]
+BilingualExportState = Literal["idle", "queued", "running", "completed", "failed"]
+
+
+class BilingualExportRequest(BaseModel):
+    mode: BilingualExportMode = "side_by_side"
+    refresh: bool = False
+    max_pages: int | None = Field(default=None, ge=1, le=500)
+
+
+class BilingualExportStatusOut(BaseModel):
+    job_id: str | None = None
+    status: BilingualExportState
+    progress: int = Field(default=0, ge=0, le=100)
+    current_page: int = Field(default=0, ge=0)
+    total_pages: int = Field(default=0, ge=0)
+    mode: BilingualExportMode = "side_by_side"
+    cached: bool = False
+    error: str | None = None
+    download_url: str | None = None
+    updated_at: str | None = None
+
+
 class PaperAskCitationOut(BaseModel):
     page: int
     snippet: str

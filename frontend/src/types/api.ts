@@ -279,6 +279,27 @@ export interface PaperTranslation {
   page: number | null;
 }
 
+export type BilingualExportMode = "side_by_side" | "translated_only";
+export type BilingualExportState =
+  | "idle"
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed";
+
+export interface BilingualExportStatus {
+  job_id: string | null;
+  status: BilingualExportState;
+  progress: number;
+  current_page: number;
+  total_pages: number;
+  mode: BilingualExportMode;
+  cached: boolean;
+  error: string | null;
+  download_url: string | null;
+  updated_at: string | null;
+}
+
 export interface PaperAskCitation {
   page: number;
   snippet: string;

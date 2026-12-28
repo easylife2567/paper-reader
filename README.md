@@ -69,7 +69,7 @@ npm run dev
 - 首次打开拖入本地 PDF 或粘贴 arXiv ID / DOI，提交后直接进入阅读工作台；
 - 已有课题与锚点时，再次打开会直接回到上次阅读的论文。
 
-## LLM API Key 配置（用于总结 / 翻译 / 问 AI）
+## LLM API Key 配置（用于总结 / 翻译 / 双语 PDF 导出 / 问 AI）
 
 点击阅读器顶栏右侧的 **设置** 图标，在「模型接口（OpenAI 兼容）」中填入：
 - `Base URL`（默认 `https://api.openai.com/v1`，支持任意 OpenAI 兼容服务）
@@ -78,13 +78,21 @@ npm run dev
 
 配置仅保存在本地 `data/llm_settings.json`（已加入 `.gitignore`，接口响应仅返回末四位脱敏提示，不返回明文 Key）。未配置 Key 时阅读器、双向推荐、脉络与划词拓展文献均可正常使用。
 
+### 整篇双语对照 PDF 导出
+
+侧栏「翻译」页签底部提供整篇双语 PDF 导出（默认 **左右对照**，可选 **仅译文版**），基于轻量级 `pymupdf`（`pymupdf>=1.24.0,<2.0.0`，无 PyTorch / ONNX 重型依赖）保留原图、图表、矢量线与公式区域，并复用已配置的 OpenAI 兼容 API Key 异步生成、缓存到本地 `data/exports/`。
+
+> **升级依赖提示**：若主仓库已有旧的 `backend/.venv`，合入本功能后请重新执行 `uv pip install --python .venv/bin/python -e ".[dev]"`（或 `.venv/bin/pip install -e ".[dev]"`）以安装新增的 `pymupdf` 依赖。
+
 ### 可选环境变量
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
 | `PAPERREADER_DB_PATH` | `data/paperreader.db` | SQLite 数据库路径 |
 | `PAPERREADER_PDF_DIR` | `<db所在目录>/pdfs` | 上传/下载 PDF 的本地存储目录 |
-| `PAPERREADER_CACHE_DIR` | `<db所在目录>/cache` | PDF 分页文本与阅读卡本地缓存目录 |
+| `PAPERREADER_CACHE_DIR` | `<db所在目录>/cache` | PDF 分页文本、阅读卡与导出状态缓存目录 |
+| `PAPERREADER_EXPORTS_DIR` | `<db所在目录>/exports` | 双语对照 PDF 导出结果目录 |
+| `PAPERREADER_CJK_FONT_PATH` | 自动发现 | 可选，指定双语导出使用的本地中文字体路径 |
 | `PAPERREADER_LLM_SETTINGS` | `<db所在目录>/llm_settings.json` | 本地 LLM 配置文件路径 |
 | `PAPERREADER_LLM_BASE_URL` | `https://api.openai.com/v1` | LLM 接口默认 Base URL |
 | `PAPERREADER_LLM_MODEL` | `gpt-4o-mini` | LLM 默认模型名 |

@@ -22,6 +22,9 @@ from app.schemas import (
     AuthProfileUpdateRequest,
     AuthSetupRequest,
     AuthStatusOut,
+    BilingualExportMode,
+    BilingualExportRequest,
+    BilingualExportStatusOut,
     CitationStats,
     FavoriteUpdateRequest,
     LLMSettingsOut,
@@ -68,6 +71,10 @@ from app.services.auth_service import (
     SESSION_TTL_SECONDS,
     AuthError,
     AuthService,
+)
+from app.services.bilingual_export_service import (
+    BilingualExportService,
+    TranslateBatchFn,
 )
 from app.services.library_service import (
     get_library,
@@ -117,6 +124,7 @@ def create_app(
     llm_client: LLMClient | None = None,
     auth_service: AuthService | None = None,
     pdf_download_transport: httpx.AsyncBaseTransport | None = None,
+    bilingual_translate_fn: TranslateBatchFn | None = None,
     now_provider: Callable[[], datetime] | None = None,
 ) -> FastAPI:
     app_settings = settings or get_settings()
@@ -136,6 +144,12 @@ def create_app(
         timeout=max(app_settings.http_timeout_seconds, 45.0),
     )
     auth = auth_service or AuthService(app_settings.resolved_profile_path)
+    export_service = BilingualExportService(
+        db=database,
+        settings=app_settings,
+        llm_client=llm,
+        translate_fn=bilingual_translate_fn,
+    )
     clock = now_provider or (lambda: datetime.now(timezone.utc))
 
     @asynccontextmanager
@@ -143,7 +157,11 @@ def create_app(
         database.init()
         app_settings.pdf_dir.mkdir(parents=True, exist_ok=True)
         app_settings.resolved_cache_dir.mkdir(parents=True, exist_ok=True)
-        yield
+        app_settings.resolved_exports_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            yield
+        finally:
+            await export_service.shutdown()
 
     app = FastAPI(title="PaperReader API", version="0.3.0", lifespan=lifespan)
     app.state.settings = app_settings
@@ -153,6 +171,7 @@ def create_app(
     app.state.llm_settings_store = llm_store
     app.state.llm_client = llm
     app.state.auth_service = auth
+    app.state.bilingual_export_service = export_service
     app.state.pdf_download_transport = pdf_download_transport
     app.state.now_provider = clock
 
@@ -199,6 +218,9 @@ def create_app(
 
     def get_auth_service() -> AuthService:
         return app.state.auth_service
+
+    def get_bilingual_export_service() -> BilingualExportService:
+        return app.state.bilingual_export_service
 
     def get_pdf_transport() -> httpx.AsyncBaseTransport | None:
         return app.state.pdf_download_transport
@@ -697,6 +719,66 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except LLMServiceError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/papers/{paper_id}/export-bilingual",
+        response_model=BilingualExportStatusOut,
+    )
+    async def post_paper_export_bilingual(
+        paper_id: str,
+        payload: BilingualExportRequest | None = None,
+        svc: BilingualExportService = Depends(get_bilingual_export_service),
+    ) -> dict[str, Any]:
+        req = payload or BilingualExportRequest()
+        try:
+            return await svc.start_export(
+                paper_id=paper_id,
+                mode=req.mode,
+                refresh=req.refresh,
+                max_pages=req.max_pages,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LLMNotConfiguredError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/papers/{paper_id}/export-bilingual/status",
+        response_model=BilingualExportStatusOut,
+    )
+    def get_paper_export_bilingual_status(
+        paper_id: str,
+        mode: BilingualExportMode = Query(default="side_by_side"),
+        svc: BilingualExportService = Depends(get_bilingual_export_service),
+    ) -> dict[str, Any]:
+        try:
+            return svc.get_status(paper_id=paper_id, mode=mode)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/papers/{paper_id}/export-bilingual/download")
+    def download_paper_export_bilingual(
+        paper_id: str,
+        mode: BilingualExportMode = Query(default="side_by_side"),
+        svc: BilingualExportService = Depends(get_bilingual_export_service),
+    ) -> FileResponse:
+        try:
+            pdf_file, filename = svc.get_download_info(paper_id=paper_id, mode=mode)
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return FileResponse(
+            path=str(pdf_file),
+            media_type="application/pdf",
+            filename=filename,
+        )
 
     @app.post("/api/papers/{paper_id}/ask", response_model=PaperAskOut)
     async def post_paper_ask(

@@ -198,6 +198,7 @@ export function Sidebar({
 
         {activeTab === "translate" && (
           <TranslateTab
+            paperId={activePaper.id}
             entries={translations}
             loading={translateLoading}
             errorMessage={translateError}

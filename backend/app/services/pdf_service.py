@@ -102,7 +102,13 @@ def summary_cache_path(cache_dir: Path, paper_id: str) -> Path:
 
 
 def invalidate_paper_caches(cache_dir: Path, paper_id: str) -> None:
-    for path in (pages_cache_path(cache_dir, paper_id), summary_cache_path(cache_dir, paper_id)):
+    targets = [
+        pages_cache_path(cache_dir, paper_id),
+        summary_cache_path(cache_dir, paper_id),
+        cache_dir / f"export_{paper_id}_side_by_side.json",
+        cache_dir / f"export_{paper_id}_translated_only.json",
+    ]
+    for path in targets:
         try:
             if path.is_file():
                 path.unlink()

@@ -1,6 +1,8 @@
 import type {
   AnchorSwitchResponse,
   AuthStatus,
+  BilingualExportMode,
+  BilingualExportStatus,
   FeedbackAction,
   LLMSettings,
   LibraryFilter,
@@ -383,6 +385,88 @@ export async function translatePaper(
       body: JSON.stringify(payload),
     },
   );
+}
+
+export async function startBilingualExport(
+  paperId: string,
+  payload?: {
+    mode?: BilingualExportMode;
+    refresh?: boolean;
+    max_pages?: number;
+  },
+): Promise<BilingualExportStatus> {
+  return requestJson<BilingualExportStatus>(
+    `/api/papers/${encodeURIComponent(paperId)}/export-bilingual`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: payload?.mode ?? "side_by_side",
+        refresh: payload?.refresh ?? false,
+        ...(payload?.max_pages !== undefined ? { max_pages: payload.max_pages } : {}),
+      }),
+    },
+  );
+}
+
+export async function getBilingualExportStatus(
+  paperId: string,
+  mode: BilingualExportMode = "side_by_side",
+): Promise<BilingualExportStatus> {
+  const qs = new URLSearchParams({ mode });
+  return requestJson<BilingualExportStatus>(
+    `/api/papers/${encodeURIComponent(paperId)}/export-bilingual/status?${qs.toString()}`,
+  );
+}
+
+export function getBilingualExportDownloadUrl(
+  paperId: string,
+  mode: BilingualExportMode = "side_by_side",
+): string {
+  const qs = new URLSearchParams({ mode });
+  return `/api/papers/${encodeURIComponent(paperId)}/export-bilingual/download?${qs.toString()}`;
+}
+
+export async function downloadBilingualExportPdf(
+  paperId: string,
+  mode: BilingualExportMode = "side_by_side",
+  customUrl?: string | null,
+): Promise<void> {
+  const url = customUrl || getBilingualExportDownloadUrl(paperId, mode);
+  const resp = await fetch(url, { credentials: "include" });
+  if (!resp.ok) {
+    if (resp.status === 401) {
+      unauthorizedHandler?.();
+    }
+    throw new ApiError(await parseErrorMessage(resp), resp.status);
+  }
+
+  const disposition = resp.headers.get("content-disposition") || "";
+  let filename = `${paperId}_${mode === "side_by_side" ? "bilingual" : "translated"}.pdf`;
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+  const plainMatch = disposition.match(/filename="?([^";]+)"?/i);
+  if (utf8Match?.[1]) {
+    try {
+      filename = decodeURIComponent(utf8Match[1]);
+    } catch {
+      // keep fallback filename
+    }
+  } else if (plainMatch?.[1]) {
+    filename = plainMatch[1];
+  }
+
+  const blob = await resp.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 export async function askPaper(

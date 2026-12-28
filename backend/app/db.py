@@ -104,6 +104,15 @@ CREATE TABLE IF NOT EXISTS recommendation_logs (
     action TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_reading_states_topic_status
+    ON reading_states(topic_id, status);
+CREATE INDEX IF NOT EXISTS idx_research_questions_topic_anchor
+    ON research_questions(topic_id, anchor_paper_id, status);
+CREATE INDEX IF NOT EXISTS idx_recommendation_logs_topic_anchor
+    ON recommendation_logs(topic_id, anchor_paper_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_recommendation_logs_topic_candidate_action
+    ON recommendation_logs(topic_id, candidate_paper_id, action);
 """
 
 

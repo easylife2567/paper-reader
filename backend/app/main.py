@@ -1,27 +1,49 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
 from app.clients.academic import AcademicAPIError, AcademicClient
 from app.config import Settings, get_settings
 from app.db import Database, new_id, serialize_paper_row, utc_now_iso
+from app.recommender_config import RecommenderConfigStore
 from app.schemas import (
+    AnchorSwitchRequest,
+    AnchorSwitchResponse,
     CitationStats,
     PaperOut,
+    QuestionBranchOut,
     ReadingStateOut,
     ReadingStateUpdate,
+    RecommendationFeedbackRequest,
+    RecommendationFeedbackResponse,
+    RecommenderSettingsOut,
+    RecommenderSettingsUpdate,
+    ResearchQuestionCreate,
+    ResearchQuestionUpdate,
     SeedImportResponse,
     TopicCreate,
     TopicDetailOut,
     TopicPaperOut,
+    TopicRecommendationsResponse,
     TopicSummary,
+    TopicTimelineOut,
     VenueSettingsResponse,
+)
+from app.services.recommendation_service import (
+    create_question_branch,
+    get_topic_recommendations,
+    get_topic_timeline,
+    list_topic_questions,
+    record_recommendation_feedback,
+    switch_topic_anchor,
+    update_question_branch,
 )
 from app.services.seed_service import import_seed_paper
 from app.venues import load_venue_config
@@ -46,6 +68,8 @@ def create_app(
     *,
     settings: Settings | None = None,
     academic_client: AcademicClient | None = None,
+    recommender_config_store: RecommenderConfigStore | None = None,
+    now_provider: Callable[[], datetime] | None = None,
 ) -> FastAPI:
     app_settings = settings or get_settings()
     database = Database(app_settings.db_path)
@@ -53,6 +77,10 @@ def create_app(
         timeout=app_settings.http_timeout_seconds,
         mailto=app_settings.openalex_mailto,
     )
+    rec_store = recommender_config_store or RecommenderConfigStore(
+        app_settings.recommender_config_path
+    )
+    clock = now_provider or (lambda: datetime.now(timezone.utc))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -60,10 +88,12 @@ def create_app(
         app_settings.pdf_dir.mkdir(parents=True, exist_ok=True)
         yield
 
-    app = FastAPI(title="PaperReader API", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="PaperReader API", version="0.2.0", lifespan=lifespan)
     app.state.settings = app_settings
     app.state.db = database
     app.state.academic_client = client
+    app.state.recommender_config = rec_store
+    app.state.now_provider = clock
 
     app.add_middleware(
         CORSMiddleware,
@@ -82,6 +112,12 @@ def create_app(
     def get_client() -> AcademicClient:
         return app.state.academic_client
 
+    def get_rec_store() -> RecommenderConfigStore:
+        return app.state.recommender_config
+
+    def get_now() -> datetime:
+        return app.state.now_provider()
+
     @app.get("/api/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "service": "paperreader"}
@@ -89,6 +125,26 @@ def create_app(
     @app.get("/api/settings/venues", response_model=VenueSettingsResponse)
     def get_venue_settings(cfg: Settings = Depends(get_app_settings)) -> dict[str, Any]:
         return load_venue_config(cfg.venue_config_path)
+
+    @app.get("/api/settings/recommender", response_model=RecommenderSettingsOut)
+    def get_recommender_settings(
+        store: RecommenderConfigStore = Depends(get_rec_store),
+    ) -> dict[str, Any]:
+        return store.get().to_dict()
+
+    @app.put("/api/settings/recommender", response_model=RecommenderSettingsOut)
+    def update_recommender_settings(
+        payload: RecommenderSettingsUpdate,
+        store: RecommenderConfigStore = Depends(get_rec_store),
+    ) -> dict[str, Any]:
+        updates = payload.resolved_weight_updates()
+        if not updates:
+            raise HTTPException(status_code=400, detail="At least one weight field must be provided")
+        try:
+            updated = store.update_weights(updates)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return updated.to_dict()
 
     @app.get("/api/topics", response_model=list[TopicSummary])
     def list_topics(db: Database = Depends(get_db)) -> list[dict[str, Any]]:
@@ -325,6 +381,212 @@ def create_app(
             ).fetchone()
         assert row is not None
         return _serialize_reading_state(row)
+
+    @app.get("/api/topics/{topic_id}/recommendations", response_model=TopicRecommendationsResponse)
+    async def fetch_topic_recommendations(
+        topic_id: str,
+        limit: int = Query(default=4, ge=1, le=10),
+        question_limit: int = Query(default=3, ge=1, le=6),
+        include_logs: bool = Query(default=True),
+        enrich_frontier: bool = Query(default=True),
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
+        academic: AcademicClient = Depends(get_client),
+        now: datetime = Depends(get_now),
+    ) -> dict[str, Any]:
+        try:
+            return await get_topic_recommendations(
+                db=db,
+                settings=cfg,
+                config_store=store,
+                topic_id=topic_id,
+                academic_client=academic,
+                limit=limit,
+                question_limit=question_limit,
+                include_logs=include_logs,
+                write_logs=True,
+                enrich_frontier=enrich_frontier,
+                now=now,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/topics/{topic_id}/recommendations/feedback",
+        response_model=RecommendationFeedbackResponse,
+    )
+    async def post_recommendation_feedback(
+        topic_id: str,
+        payload: RecommendationFeedbackRequest,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
+        academic: AcademicClient = Depends(get_client),
+        now: datetime = Depends(get_now),
+    ) -> dict[str, Any]:
+        try:
+            return await record_recommendation_feedback(
+                db=db,
+                settings=cfg,
+                config_store=store,
+                topic_id=topic_id,
+                candidate_paper_id=payload.candidate_paper_id,
+                direction=payload.direction,
+                action=payload.action,
+                academic_client=academic,
+                question_id=payload.question_id,
+                log_id=payload.log_id,
+                limit=payload.limit,
+                question_limit=payload.question_limit,
+                now=now,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/topics/{topic_id}/questions", response_model=list[QuestionBranchOut])
+    def get_topic_questions(
+        topic_id: str,
+        anchor_paper_id: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        include_recommendations: bool = Query(default=True),
+        limit: int = Query(default=3, ge=1, le=6),
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
+        now: datetime = Depends(get_now),
+    ) -> list[dict[str, Any]]:
+        try:
+            return list_topic_questions(
+                db=db,
+                settings=cfg,
+                config_store=store,
+                topic_id=topic_id,
+                anchor_paper_id=anchor_paper_id,
+                status=status,
+                include_recommendations=include_recommendations,
+                limit=limit,
+                now=now,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/topics/{topic_id}/questions",
+        response_model=QuestionBranchOut,
+        status_code=201,
+    )
+    async def post_topic_question(
+        topic_id: str,
+        payload: ResearchQuestionCreate,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
+        academic: AcademicClient = Depends(get_client),
+        now: datetime = Depends(get_now),
+    ) -> dict[str, Any]:
+        try:
+            return await create_question_branch(
+                db=db,
+                settings=cfg,
+                config_store=store,
+                topic_id=topic_id,
+                text=payload.text,
+                academic_client=academic,
+                anchor_paper_id=payload.anchor_paper_id,
+                quote_snippet=payload.quote_snippet,
+                direction=payload.direction,
+                limit=payload.limit,
+                now=now,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.patch(
+        "/api/topics/{topic_id}/questions/{question_id}",
+        response_model=QuestionBranchOut,
+    )
+    def patch_topic_question(
+        topic_id: str,
+        question_id: str,
+        payload: ResearchQuestionUpdate,
+        limit: int = Query(default=3, ge=1, le=6),
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
+        now: datetime = Depends(get_now),
+    ) -> dict[str, Any]:
+        try:
+            return update_question_branch(
+                db=db,
+                settings=cfg,
+                config_store=store,
+                topic_id=topic_id,
+                question_id=question_id,
+                text=payload.text,
+                quote_snippet=payload.quote_snippet,
+                direction=payload.direction,
+                status=payload.status,
+                limit=limit,
+                now=now,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/topics/{topic_id}/anchor", response_model=AnchorSwitchResponse)
+    async def post_switch_anchor(
+        topic_id: str,
+        payload: AnchorSwitchRequest,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
+        academic: AcademicClient = Depends(get_client),
+        now: datetime = Depends(get_now),
+    ) -> dict[str, Any]:
+        try:
+            return await switch_topic_anchor(
+                db=db,
+                settings=cfg,
+                config_store=store,
+                topic_id=topic_id,
+                paper_id=payload.paper_id,
+                academic_client=academic,
+                fetch_citations=payload.fetch_citations,
+                limit=payload.limit,
+                question_limit=payload.question_limit,
+                now=now,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/topics/{topic_id}/timeline", response_model=TopicTimelineOut)
+    def fetch_topic_timeline(
+        topic_id: str,
+        limit: int = Query(default=5, ge=1, le=10),
+        question_limit: int = Query(default=3, ge=1, le=6),
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
+        now: datetime = Depends(get_now),
+    ) -> dict[str, Any]:
+        try:
+            return get_topic_timeline(
+                db=db,
+                settings=cfg,
+                config_store=store,
+                topic_id=topic_id,
+                limit=limit,
+                question_limit=question_limit,
+                now=now,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return app
 

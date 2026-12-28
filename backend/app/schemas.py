@@ -97,3 +97,195 @@ class VenueSettingsResponse(BaseModel):
     default_tier: float
     tiers: dict[str, float]
     venues: list[dict[str, Any]]
+
+
+RecommendationDirection = Literal["backward", "forward", "question_branch"]
+QuestionDirection = Literal["backward", "forward", "both"]
+QuestionStatus = Literal["open", "answered", "dismissed"]
+FeedbackAction = Literal[
+    "click",
+    "to_read",
+    "accept",
+    "skip",
+    "dismiss",
+    "too_hard",
+    "already_read",
+]
+
+
+class RecommenderWeightsOut(BaseModel):
+    topic_relevance: float = Field(..., ge=0.0)
+    role_match: float = Field(..., ge=0.0)
+    citation_strength: float = Field(..., ge=0.0)
+    venue_weight: float = Field(..., ge=0.0)
+    time_fit: float = Field(..., ge=0.0)
+
+
+class RecommenderWeightsUpdate(BaseModel):
+    topic_relevance: float | None = Field(default=None, ge=0.0)
+    role_match: float | None = Field(default=None, ge=0.0)
+    citation_strength: float | None = Field(default=None, ge=0.0)
+    venue_weight: float | None = Field(default=None, ge=0.0)
+    time_fit: float | None = Field(default=None, ge=0.0)
+
+
+class RecommenderSettingsOut(BaseModel):
+    weights: RecommenderWeightsOut
+    frontier_window_months: int
+    enable_arxiv_frontier_slot: bool
+    default_limit: int
+    question_branch_limit: int
+
+
+class RecommenderSettingsUpdate(BaseModel):
+    weights: RecommenderWeightsUpdate | None = None
+    topic_relevance: float | None = Field(default=None, ge=0.0)
+    role_match: float | None = Field(default=None, ge=0.0)
+    citation_strength: float | None = Field(default=None, ge=0.0)
+    venue_weight: float | None = Field(default=None, ge=0.0)
+    time_fit: float | None = Field(default=None, ge=0.0)
+
+    def resolved_weight_updates(self) -> dict[str, float]:
+        merged: dict[str, float] = {}
+        if self.weights is not None:
+            for key, val in self.weights.model_dump(exclude_none=True).items():
+                merged[key] = val
+        for key in (
+            "topic_relevance",
+            "role_match",
+            "citation_strength",
+            "venue_weight",
+            "time_fit",
+        ):
+            val = getattr(self, key)
+            if val is not None:
+                merged[key] = val
+        return merged
+
+
+class ResearchQuestionOut(BaseModel):
+    id: str
+    topic_id: str
+    anchor_paper_id: str
+    text: str
+    quote_snippet: str | None = None
+    direction: QuestionDirection | None = None
+    status: QuestionStatus
+    created_at: str
+
+
+class ResearchQuestionCreate(BaseModel):
+    text: str = Field(..., min_length=1, max_length=500)
+    anchor_paper_id: str | None = None
+    quote_snippet: str | None = Field(default=None, max_length=1000)
+    direction: QuestionDirection = "both"
+    limit: int = Field(default=3, ge=1, le=6)
+
+
+class ResearchQuestionUpdate(BaseModel):
+    text: str | None = Field(default=None, min_length=1, max_length=500)
+    quote_snippet: str | None = Field(default=None, max_length=1000)
+    direction: QuestionDirection | None = None
+    status: QuestionStatus | None = None
+
+
+class RecommendationItemOut(BaseModel):
+    paper: PaperOut
+    direction: RecommendationDirection
+    score: float
+    score_breakdown: dict[str, Any] = Field(default_factory=dict)
+    reason: str
+    log_id: str | None = None
+    question_id: str | None = None
+    is_arxiv_frontier: bool = False
+    frontier_protected: bool = False
+    co_citation_count: int = 0
+
+
+class RecommendationLogOut(BaseModel):
+    id: str
+    topic_id: str
+    anchor_paper_id: str
+    question_id: str | None = None
+    candidate_paper_id: str
+    direction: str
+    score_breakdown: dict[str, Any] = Field(default_factory=dict)
+    reason: str | None = None
+    action: str | None = None
+    created_at: str
+
+
+class QuestionBranchOut(BaseModel):
+    question: ResearchQuestionOut
+    recommendations: list[RecommendationItemOut] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class TopicRecommendationsResponse(BaseModel):
+    topic_id: str
+    anchor_paper_id: str | None = None
+    anchor_paper: PaperOut | None = None
+    backward: list[RecommendationItemOut] = Field(default_factory=list)
+    forward: list[RecommendationItemOut] = Field(default_factory=list)
+    question_branches: list[QuestionBranchOut] = Field(default_factory=list)
+    logs: list[RecommendationLogOut] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class RecommendationFeedbackRequest(BaseModel):
+    candidate_paper_id: str
+    direction: RecommendationDirection
+    action: FeedbackAction
+    question_id: str | None = None
+    log_id: str | None = None
+    limit: int = Field(default=4, ge=1, le=10)
+    question_limit: int = Field(default=3, ge=1, le=6)
+
+
+class RecommendationFeedbackResponse(BaseModel):
+    feedback_log: RecommendationLogOut
+    reading_state: ReadingStateOut | None = None
+    is_negative: bool
+    recommendations: TopicRecommendationsResponse | None = None
+
+
+class AnchorSwitchRequest(BaseModel):
+    paper_id: str
+    fetch_citations: bool = True
+    limit: int = Field(default=4, ge=1, le=10)
+    question_limit: int = Field(default=3, ge=1, le=6)
+
+
+class AnchorSwitchResponse(BaseModel):
+    topic: TopicSummary
+    anchor_paper: PaperOut
+    fetched_citations: bool = False
+    citation_stats: CitationStats
+    recommendations: TopicRecommendationsResponse
+    warnings: list[str] = Field(default_factory=list)
+
+
+class TimelineNodeOut(BaseModel):
+    paper: PaperOut
+    reading_state: ReadingStateOut | None = None
+    relation_type: str
+    score: float | None = None
+    reason: str | None = None
+    co_citation_count: int = 0
+    is_arxiv_frontier: bool = False
+    frontier_protected: bool = False
+
+
+class TimelineQuestionBranchOut(BaseModel):
+    question: ResearchQuestionOut
+    nodes: list[TimelineNodeOut] = Field(default_factory=list)
+
+
+class TopicTimelineOut(BaseModel):
+    topic: TopicSummary
+    anchor: TimelineNodeOut | None = None
+    backward: list[TimelineNodeOut] = Field(default_factory=list)
+    forward: list[TimelineNodeOut] = Field(default_factory=list)
+    question_branches: list[TimelineQuestionBranchOut] = Field(default_factory=list)
+    status_counts: dict[str, int] = Field(default_factory=dict)
+    citation_stats: CitationStats

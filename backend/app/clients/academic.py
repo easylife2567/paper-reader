@@ -137,55 +137,61 @@ def parse_openalex_work(work: dict[str, Any]) -> ExternalPaper | None:
     )
 
 
-def parse_arxiv_atom(xml_text: str) -> ExternalPaper | None:
+def parse_arxiv_atom_entries(xml_text: str) -> list[ExternalPaper]:
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
         raise AcademicAPIError(f"Failed to parse arXiv XML response: {exc}") from exc
 
-    entry = root.find("atom:entry", ATOM_NS)
-    if entry is None:
-        return None
+    papers: list[ExternalPaper] = []
+    for entry in root.findall("atom:entry", ATOM_NS):
+        raw_title = (entry.findtext("atom:title", default="", namespaces=ATOM_NS) or "").strip()
+        title = " ".join(raw_title.split())
+        if not title or title.lower() == "error":
+            continue
 
-    raw_title = (entry.findtext("atom:title", default="", namespaces=ATOM_NS) or "").strip()
-    title = " ".join(raw_title.split())
-    if not title or title.lower() == "error":
-        return None
+        authors = [
+            " ".join((author.findtext("atom:name", default="", namespaces=ATOM_NS) or "").split())
+            for author in entry.findall("atom:author", ATOM_NS)
+        ]
+        authors = [a for a in authors if a]
 
-    authors = [
-        " ".join((author.findtext("atom:name", default="", namespaces=ATOM_NS) or "").split())
-        for author in entry.findall("atom:author", ATOM_NS)
-    ]
-    authors = [a for a in authors if a]
+        raw_summary = (entry.findtext("atom:summary", default="", namespaces=ATOM_NS) or "").strip()
+        abstract = " ".join(raw_summary.split()) or None
 
-    raw_summary = (entry.findtext("atom:summary", default="", namespaces=ATOM_NS) or "").strip()
-    abstract = " ".join(raw_summary.split()) or None
+        published = (entry.findtext("atom:published", default="", namespaces=ATOM_NS) or "").strip()
+        year: int | None = None
+        if len(published) >= 4 and published[:4].isdigit():
+            year = int(published[:4])
 
-    published = (entry.findtext("atom:published", default="", namespaces=ATOM_NS) or "").strip()
-    year: int | None = None
-    if len(published) >= 4 and published[:4].isdigit():
-        year = int(published[:4])
+        entry_id = entry.findtext("atom:id", default="", namespaces=ATOM_NS) or ""
+        arxiv_id = extract_arxiv_id(entry_id)
 
-    entry_id = entry.findtext("atom:id", default="", namespaces=ATOM_NS) or ""
-    arxiv_id = extract_arxiv_id(entry_id)
+        doi: str | None = None
+        for child in entry:
+            if child.tag.endswith("doi") and child.text:
+                doi = extract_doi(child.text)
+                if doi:
+                    break
 
-    doi: str | None = None
-    for child in entry:
-        if child.tag.endswith("doi") and child.text:
-            doi = extract_doi(child.text)
-            if doi:
-                break
+        papers.append(
+            ExternalPaper(
+                title=title,
+                authors=authors,
+                year=year,
+                venue="arXiv",
+                abstract=abstract,
+                arxiv_id=arxiv_id,
+                doi=doi,
+                citation_count=0,
+            )
+        )
+    return papers
 
-    return ExternalPaper(
-        title=title,
-        authors=authors,
-        year=year,
-        venue="arXiv",
-        abstract=abstract,
-        arxiv_id=arxiv_id,
-        doi=doi,
-        citation_count=0,
-    )
+
+def parse_arxiv_atom(xml_text: str) -> ExternalPaper | None:
+    entries = parse_arxiv_atom_entries(xml_text)
+    return entries[0] if entries else None
 
 
 class AcademicClient:
@@ -232,6 +238,16 @@ class AcademicClient:
             return resp.json()
         except ValueError as exc:
             raise AcademicAPIError(f"Invalid JSON response from {url}") from exc
+
+    async def fetch_openalex_by_id(self, openalex_id: str) -> ExternalPaper | None:
+        short_id = normalize_openalex_id(openalex_id)
+        if not short_id:
+            return None
+        data = await self._get_json(
+            f"{OPENALEX_BASE}/works/{short_id}",
+            params=self._openalex_params(),
+        )
+        return parse_openalex_work(data) if data else None
 
     async def fetch_openalex_by_doi(self, doi: str) -> ExternalPaper | None:
         encoded = quote(f"https://doi.org/{doi}", safe=":/")
@@ -385,6 +401,78 @@ class AcademicClient:
                 break
         return results
 
+    async def search_openalex_works(
+        self,
+        query: str,
+        *,
+        limit: int = 8,
+        from_year: int | None = None,
+        to_year: int | None = None,
+        sort: str | None = None,
+    ) -> list[ExternalPaper]:
+        cleaned = " ".join(query.split()).strip()
+        if not cleaned or limit <= 0:
+            return []
+
+        extra: dict[str, Any] = {
+            "search": cleaned,
+            "per-page": min(limit, 25),
+        }
+        filters: list[str] = []
+        if from_year is not None:
+            filters.append(f"from_publication_date:{from_year}-01-01")
+        if to_year is not None:
+            filters.append(f"to_publication_date:{to_year}-12-31")
+        if filters:
+            extra["filter"] = ",".join(filters)
+        if sort:
+            extra["sort"] = sort
+
+        data = await self._get_json(
+            f"{OPENALEX_BASE}/works",
+            params=self._openalex_params(extra),
+        )
+        results: list[ExternalPaper] = []
+        for item in (data or {}).get("results") or []:
+            parsed = parse_openalex_work(item)
+            if parsed:
+                results.append(parsed)
+            if len(results) >= limit:
+                break
+        return results
+
+    async def search_arxiv(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        sort_by: str = "submittedDate",
+        sort_order: str = "descending",
+    ) -> list[ExternalPaper]:
+        cleaned = " ".join(query.split()).strip()
+        if not cleaned or limit <= 0:
+            return []
+
+        try:
+            async with self._build_client() as client:
+                resp = await client.get(
+                    ARXIV_API_URL,
+                    params={
+                        "search_query": f"all:{cleaned}",
+                        "start": 0,
+                        "max_results": min(limit, 20),
+                        "sortBy": sort_by,
+                        "sortOrder": sort_order,
+                    },
+                )
+        except httpx.HTTPError as exc:
+            raise AcademicAPIError(f"Network error calling arXiv search API: {exc}") from exc
+
+        if resp.status_code >= 400:
+            raise AcademicAPIError(f"arXiv search API returned HTTP {resp.status_code}")
+
+        return parse_arxiv_atom_entries(resp.text)[:limit]
+
     async def fetch_citations(
         self,
         openalex_id: str,
@@ -413,3 +501,75 @@ class AcademicClient:
             if len(results) >= limit:
                 break
         return results
+
+    async def search_openalex_works(
+        self,
+        query: str,
+        *,
+        limit: int = 8,
+        from_year: int | None = None,
+        to_year: int | None = None,
+        sort: str | None = None,
+    ) -> list[ExternalPaper]:
+        cleaned = " ".join(query.split()).strip()
+        if not cleaned or limit <= 0:
+            return []
+
+        extra: dict[str, Any] = {
+            "search": cleaned,
+            "per-page": min(limit, 25),
+        }
+        filters: list[str] = []
+        if from_year is not None:
+            filters.append(f"from_publication_date:{from_year}-01-01")
+        if to_year is not None:
+            filters.append(f"to_publication_date:{to_year}-12-31")
+        if filters:
+            extra["filter"] = ",".join(filters)
+        if sort:
+            extra["sort"] = sort
+
+        data = await self._get_json(
+            f"{OPENALEX_BASE}/works",
+            params=self._openalex_params(extra),
+        )
+        results: list[ExternalPaper] = []
+        for item in (data or {}).get("results") or []:
+            parsed = parse_openalex_work(item)
+            if parsed:
+                results.append(parsed)
+            if len(results) >= limit:
+                break
+        return results
+
+    async def search_arxiv(
+        self,
+        query: str,
+        *,
+        limit: int = 5,
+        sort_by: str = "submittedDate",
+        sort_order: str = "descending",
+    ) -> list[ExternalPaper]:
+        cleaned = " ".join(query.split()).strip()
+        if not cleaned or limit <= 0:
+            return []
+
+        try:
+            async with self._build_client() as client:
+                resp = await client.get(
+                    ARXIV_API_URL,
+                    params={
+                        "search_query": f"all:{cleaned}",
+                        "start": 0,
+                        "max_results": min(limit, 20),
+                        "sortBy": sort_by,
+                        "sortOrder": sort_order,
+                    },
+                )
+        except httpx.HTTPError as exc:
+            raise AcademicAPIError(f"Network error calling arXiv search API: {exc}") from exc
+
+        if resp.status_code >= 400:
+            raise AcademicAPIError(f"arXiv search API returned HTTP {resp.status_code}")
+
+        return parse_arxiv_atom_entries(resp.text)[:limit]

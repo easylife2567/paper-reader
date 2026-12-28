@@ -13,6 +13,7 @@ class Settings:
     db_path: Path
     pdf_dir: Path
     venue_config_path: Path
+    recommender_config_path: Path | None = None
     max_citations_per_side: int = 25
     http_timeout_seconds: float = 15.0
     openalex_mailto: str | None = None
@@ -32,6 +33,13 @@ def get_settings() -> Settings:
         else (BACKEND_DIR / "config" / "venue_tiers.json")
     )
 
+    raw_rec_cfg = os.getenv("PAPERREADER_RECOMMENDER_CONFIG")
+    recommender_config_path = (
+        Path(raw_rec_cfg).expanduser().resolve()
+        if raw_rec_cfg
+        else (db_path.parent / "recommender_config.json")
+    )
+
     max_citations = int(os.getenv("PAPERREADER_MAX_CITATIONS", "25"))
     timeout = float(os.getenv("PAPERREADER_HTTP_TIMEOUT", "15.0"))
     mailto = os.getenv("PAPERREADER_OPENALEX_MAILTO")
@@ -40,6 +48,7 @@ def get_settings() -> Settings:
         db_path=db_path,
         pdf_dir=pdf_dir,
         venue_config_path=venue_config_path,
+        recommender_config_path=recommender_config_path,
         max_citations_per_side=max_citations,
         http_timeout_seconds=timeout,
         openalex_mailto=mailto,

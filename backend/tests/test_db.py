@@ -14,6 +14,8 @@ EXPECTED_TABLES = {
     "reading_states",
     "research_questions",
     "recommendation_logs",
+    "topic_tree_nodes",
+    "topic_tree_edges",
 }
 
 
@@ -28,7 +30,7 @@ def test_init_creates_six_core_tables(tmp_path: Path) -> None:
         table_names = {row["name"] for row in rows}
 
     assert EXPECTED_TABLES.issubset(table_names)
-    assert len(table_names) == 6
+    assert len(table_names) == len(EXPECTED_TABLES)
 
 
 def test_foreign_keys_and_constraints(tmp_path: Path) -> None:

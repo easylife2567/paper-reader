@@ -27,6 +27,7 @@ from app.schemas import (
     BilingualExportStatusOut,
     CitationStats,
     FavoriteUpdateRequest,
+    HomeOverviewOut,
     LLMSettingsOut,
     LLMSettingsUpdate,
     LibraryFilter,
@@ -61,6 +62,11 @@ from app.schemas import (
     TopicRecommendationsResponse,
     TopicSummary,
     TopicTimelineOut,
+    TopicTreeOut,
+    TreeExpandRequest,
+    TreeExpandResponseOut,
+    TreeNodeActionRequest,
+    TreeNodeActionResponseOut,
     VenueSettingsResponse,
 )
 from app.services.ai_service import (
@@ -109,6 +115,12 @@ from app.services.recommendation_service import (
     update_question_branch,
 )
 from app.services.seed_service import import_seed_paper
+from app.services.tree_service import (
+    apply_tree_node_action,
+    expand_tree_node,
+    get_home_overview,
+    get_topic_tree,
+)
 from app.venues import load_venue_config
 
 
@@ -472,6 +484,7 @@ def create_app(
         request: Request,
         db: Database = Depends(get_db),
         cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
         academic: AcademicClient = Depends(get_client),
     ) -> dict[str, Any]:
         content_type = (request.headers.get("content-type") or "").lower()
@@ -519,6 +532,7 @@ def create_app(
                 goal=goal,
                 pdf_bytes=pdf_bytes,
                 pdf_filename=pdf_filename,
+                config_store=store,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1161,6 +1175,91 @@ def create_app(
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/api/home", response_model=HomeOverviewOut)
+    def fetch_home_overview(
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
+    ) -> dict[str, Any]:
+        return get_home_overview(
+            db=db,
+            settings=cfg,
+            config_store=store,
+        )
+
+    @app.get("/api/topics/{topic_id}/tree", response_model=TopicTreeOut)
+    def fetch_topic_tree(
+        topic_id: str,
+        include_hidden: bool = Query(default=False),
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
+    ) -> dict[str, Any]:
+        try:
+            return get_topic_tree(
+                db=db,
+                settings=cfg,
+                topic_id=topic_id,
+                include_hidden=include_hidden,
+                config_store=store,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/topics/{topic_id}/tree/expand", response_model=TreeExpandResponseOut)
+    async def post_expand_topic_tree(
+        topic_id: str,
+        payload: TreeExpandRequest,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
+        academic: AcademicClient = Depends(get_client),
+        now: datetime = Depends(get_now),
+    ) -> dict[str, Any]:
+        try:
+            return await expand_tree_node(
+                db=db,
+                settings=cfg,
+                config_store=store,
+                topic_id=topic_id,
+                paper_id=payload.paper_id,
+                direction=payload.direction,
+                limit=payload.limit,
+                academic_client=academic,
+                now=now,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/topics/{topic_id}/tree/node-action", response_model=TreeNodeActionResponseOut)
+    async def post_topic_tree_node_action(
+        topic_id: str,
+        payload: TreeNodeActionRequest,
+        db: Database = Depends(get_db),
+        cfg: Settings = Depends(get_app_settings),
+        store: RecommenderConfigStore = Depends(get_rec_store),
+        academic: AcademicClient = Depends(get_client),
+        now: datetime = Depends(get_now),
+    ) -> dict[str, Any]:
+        try:
+            return await apply_tree_node_action(
+                db=db,
+                settings=cfg,
+                config_store=store,
+                topic_id=topic_id,
+                paper_id=payload.paper_id,
+                action=payload.action,
+                refill=payload.refill,
+                academic_client=academic,
+                now=now,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return app
 

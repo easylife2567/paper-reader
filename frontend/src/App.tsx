@@ -2,11 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AbstractPaperView } from "./components/AbstractPaperView";
 import { DigestView, type DigestExpandRequest } from "./components/DigestView";
+import { HomeView } from "./components/HomeView";
 import { LibraryView } from "./components/LibraryView";
 import { LiteratureTreeView } from "./components/LiteratureTreeView";
 import { LoginPortal } from "./components/LoginPortal";
 import { PdfReader } from "./components/PdfReader";
-import { SeedDropZone } from "./components/SeedDropZone";
 import { SettingsModal } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar } from "./components/TopBar";
@@ -20,6 +20,7 @@ import {
   generatePaperDigest,
   getAuthStatus,
   getCachedPaperDigest,
+  getHomeOverview,
   getPaper,
   getPaperPdfUrl,
   getTopicDetail,
@@ -41,6 +42,7 @@ import { buildQuestionTextFromSelection } from "./lib/format";
 import type {
   AuthStatus,
   FeedbackAction,
+  HomeOverview,
   LayoutMode,
   LibraryPaperItem,
   Paper,
@@ -58,10 +60,10 @@ import type {
 const SIDEBAR_OPEN_KEY = "paperreader.sidebar_open";
 const LAST_TOPIC_KEY = "paperreader.last_topic_id";
 
-type MainViewMode = "reader" | "library" | "tree";
+type MainViewMode = "home" | "reader" | "library" | "tree";
 
 interface NavHistoryEntry {
-  kind?: "paper" | "library";
+  kind?: "home" | "paper" | "library";
   topicId: string;
   paperId: string;
   title: string;
@@ -95,27 +97,48 @@ function readStoredSidebarOpen(): boolean {
 function buildNavigationUrl(
   topicId: string,
   paperId: string,
-  kind: "paper" | "library" = "paper",
+  kind: "home" | "paper" | "library" = "paper",
 ): string {
   const url = new URL(window.location.href);
+  if (kind === "home") {
+    url.searchParams.delete("topic");
+    url.searchParams.delete("paper");
+    url.searchParams.delete("view");
+    return `${url.pathname}${url.search}${url.hash}`;
+  }
+  if (kind === "library") {
+    if (topicId) {
+      url.searchParams.set("topic", topicId);
+    } else {
+      url.searchParams.delete("topic");
+    }
+    if (paperId) {
+      url.searchParams.set("paper", paperId);
+    } else {
+      url.searchParams.delete("paper");
+    }
+    url.searchParams.set("view", "library");
+    return `${url.pathname}${url.search}${url.hash}`;
+  }
   url.searchParams.set("topic", topicId);
   url.searchParams.set("paper", paperId);
-  if (kind === "library") {
-    url.searchParams.set("view", "library");
-  } else {
-    url.searchParams.delete("view");
-  }
+  url.searchParams.delete("view");
   return `${url.pathname}${url.search}${url.hash}`;
 }
 
-function readUrlNavigationParams(): { topicId: string | null; paperId: string | null } {
+function readUrlNavigationParams(): {
+  topicId: string | null;
+  paperId: string | null;
+  view: string | null;
+} {
   try {
     const params = new URLSearchParams(window.location.search);
     const topicId = params.get("topic")?.trim() || null;
     const paperId = params.get("paper")?.trim() || null;
-    return { topicId, paperId };
+    const view = params.get("view")?.trim() || null;
+    return { topicId, paperId, view };
   } catch {
-    return { topicId: null, paperId: null };
+    return { topicId: null, paperId: null, view: null };
   }
 }
 
@@ -139,12 +162,14 @@ export function App() {
   const [activePaper, setActivePaper] = useState<Paper | null>(null);
   const [readingStates, setReadingStates] = useState<Record<string, ReadingState>>({});
 
-  // Cold-start import state
+  // Cold-start & study home state
+  const [homeOverview, setHomeOverview] = useState<HomeOverview | null>(null);
+  const [homeLoading, setHomeLoading] = useState(false);
   const [isImportingSeed, setIsImportingSeed] = useState(false);
   const [seedError, setSeedError] = useState<string | null>(null);
 
-  // Layout & modals (Plan D dual-mode focus workspace: default 'digest' | 'compare')
-  const [mainView, setMainView] = useState<MainViewMode>("reader");
+  // Layout & modals (default quiet Study Home; dual-mode focus workspace in reader)
+  const [mainView, setMainView] = useState<MainViewMode>("home");
   const [layoutMode, setLayoutMode] = useState<LayoutMode>("digest");
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readStoredSidebarOpen);
   const [compareSidebarOpen, setCompareSidebarOpen] = useState(false);
@@ -247,7 +272,7 @@ export function App() {
     const stack = navStackRef.current;
     if (idx < 0 || idx >= stack.length) return;
     const current = stack[idx];
-    if (current.kind === "library" || current.page === page) return;
+    if (current.kind === "library" || current.kind === "home" || current.page === page) return;
 
     const updatedEntry: NavHistoryEntry = { ...current, page };
     const nextStack = stack.slice();
@@ -307,8 +332,10 @@ export function App() {
       if (
         currentEntry &&
         (currentEntry.kind ?? "paper") === (normalizedEntry.kind ?? "paper") &&
-        currentEntry.topicId === normalizedEntry.topicId &&
-        (normalizedEntry.kind === "library" || currentEntry.paperId === normalizedEntry.paperId)
+        (normalizedEntry.kind === "home" ||
+          (currentEntry.topicId === normalizedEntry.topicId &&
+            (normalizedEntry.kind === "library" ||
+              currentEntry.paperId === normalizedEntry.paperId)))
       ) {
         const updated = {
           ...currentEntry,
@@ -467,6 +494,18 @@ export function App() {
     },
     [applyPaperFavoriteLocally, showQuietToast],
   );
+
+  const refreshHomeOverview = useCallback(async () => {
+    setHomeLoading(true);
+    try {
+      const data = await getHomeOverview();
+      setHomeOverview(data);
+    } catch {
+      // keep existing homeOverview on transient error
+    } finally {
+      setHomeLoading(false);
+    }
+  }, []);
 
   const refreshRecommendations = useCallback(async (topicId: string) => {
     setRecLoading(true);
@@ -681,7 +720,9 @@ export function App() {
     return () => setUnauthorizedHandler(null);
   }, []);
 
-  // Initial workspace bootstrap after authentication: prioritize URL query (?topic=&paper=), then localStorage
+  // Initial workspace bootstrap after authentication:
+  // If URL carries explicit ?topic=&paper=, jump straight to reader;
+  // otherwise land on the quiet Study HomeView.
   useEffect(() => {
     if (!authChecked || !authStatus?.authenticated) {
       return;
@@ -691,44 +732,68 @@ export function App() {
     setBooting(true);
     const bootstrap = async () => {
       try {
-        const allTopics = await listTopics();
+        const [allTopics, homeData] = await Promise.all([
+          listTopics(),
+          getHomeOverview().catch(() => null),
+        ]);
         if (cancelled) return;
         const anchoredTopics = allTopics.filter((t) => Boolean(t.anchor_paper_id));
         setTopics(anchoredTopics);
+        if (homeData) {
+          setHomeOverview(homeData);
+        }
 
-        if (anchoredTopics.length > 0) {
-          const { topicId: urlTopicId, paperId: urlPaperId } = readUrlNavigationParams();
-          let storedId: string | null = null;
-          try {
-            storedId = window.localStorage.getItem(LAST_TOPIC_KEY);
-          } catch {
-            storedId = null;
-          }
+        const { topicId: urlTopicId, paperId: urlPaperId, view: urlView } =
+          readUrlNavigationParams();
 
-          const initialTopic =
-            (urlTopicId && anchoredTopics.find((t) => t.id === urlTopicId)) ||
-            (storedId && anchoredTopics.find((t) => t.id === storedId)) ||
-            anchoredTopics[0];
-
-          let preferredPaper: Paper | null = null;
-          if (urlPaperId) {
+        if (urlTopicId && urlPaperId) {
+          const matchedTopic = anchoredTopics.find((t) => t.id === urlTopicId);
+          if (matchedTopic) {
+            let preferredPaper: Paper | null = null;
             try {
               preferredPaper = await getPaper(urlPaperId);
             } catch {
               preferredPaper = null;
             }
-          }
-          if (cancelled) return;
+            if (cancelled) return;
 
-          await loadTopicWorkspace(initialTopic.id, preferredPaper, {
-            historyMode: "replace",
-          });
-        } else {
-          setCurrentTopic(null);
-          setActivePaper(null);
+            setMainView(urlView === "library" ? "library" : "reader");
+            await loadTopicWorkspace(matchedTopic.id, preferredPaper, {
+              historyMode: "replace",
+            });
+            return;
+          }
         }
+
+        if (urlView === "library") {
+          setMainView("library");
+          recordNavigation(
+            {
+              kind: "library",
+              topicId: "",
+              paperId: "",
+              title: "文献库",
+              page: 1,
+            },
+            "replace",
+          );
+          return;
+        }
+
+        // Default landing: quiet Study HomeView
+        setMainView("home");
+        recordNavigation(
+          {
+            kind: "home",
+            topicId: "",
+            paperId: "",
+            title: "书房主页",
+            page: 1,
+          },
+          "replace",
+        );
       } catch {
-        // Fall back to cold-start drop zone
+        setMainView("home");
       } finally {
         if (!cancelled) {
           setBooting(false);
@@ -739,21 +804,26 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [authChecked, authStatus?.authenticated, loadTopicWorkspace]);
+  }, [authChecked, authStatus?.authenticated, loadTopicWorkspace, recordNavigation]);
 
   // Handle browser Back/Forward (and TopBar ← 返回 via history.back()) without pushing new entries
   useEffect(() => {
     const handlePopState = (event: PopStateEvent) => {
       const seq = ++navSeqRef.current;
 
-      let targetKind: "paper" | "library" = "paper";
+      let targetKind: "home" | "paper" | "library" = "paper";
       let targetTopicId: string | null = null;
       let targetPaperId: string | null = null;
       let targetPage: number | undefined;
       let targetIdx: number | null = null;
 
       if (isBrowserNavState(event.state)) {
-        targetKind = event.state.kind === "library" ? "library" : "paper";
+        targetKind =
+          event.state.kind === "home"
+            ? "home"
+            : event.state.kind === "library"
+              ? "library"
+              : "paper";
         targetTopicId = event.state.topicId;
         targetPaperId = event.state.paperId;
         targetPage = typeof event.state.page === "number" ? event.state.page : undefined;
@@ -773,13 +843,27 @@ export function App() {
         const params = readUrlNavigationParams();
         targetTopicId = params.topicId;
         targetPaperId = params.paperId;
-        try {
-          if (new URLSearchParams(window.location.search).get("view") === "library") {
-            targetKind = "library";
-          }
-        } catch {
-          // ignore
+        if (params.view === "library") {
+          targetKind = "library";
+        } else if (!targetTopicId || !targetPaperId) {
+          targetKind = "home";
         }
+      }
+
+      if (targetKind === "home") {
+        setMainView("home");
+        const curStack = navStackRef.current;
+        if (
+          targetIdx !== null &&
+          targetIdx >= 0 &&
+          targetIdx < curStack.length &&
+          curStack[targetIdx].kind === "home"
+        ) {
+          navIndexRef.current = targetIdx;
+          setNavIndex(targetIdx);
+        }
+        void refreshHomeOverview();
+        return;
       }
 
       if (targetKind === "library") {
@@ -888,22 +972,71 @@ export function App() {
 
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
-  }, [commitNavState, loadTopicWorkspace]);
+  }, [commitNavState, loadTopicWorkspace, refreshHomeOverview]);
+
+  const handleGoHome = useCallback(() => {
+    setMainView("home");
+    recordNavigation(
+      {
+        kind: "home",
+        topicId: "",
+        paperId: "",
+        title: "书房主页",
+        page: 1,
+      },
+      "push",
+    );
+    void refreshHomeOverview();
+  }, [recordNavigation, refreshHomeOverview]);
+
+  const handleOpenLibraryFromHome = useCallback(() => {
+    setMainView("library");
+    recordNavigation(
+      {
+        kind: "library",
+        topicId: currentTopicRef.current?.id ?? "",
+        paperId: activePaperRef.current?.id ?? "",
+        title: "文献库",
+        page: Math.max(1, currentPageRef.current),
+      },
+      "push",
+    );
+  }, [recordNavigation]);
+
+  const handleOpenPaperFromHome = useCallback(
+    async (topicId: string, paper: Paper) => {
+      setMainView("reader");
+      await loadTopicWorkspace(topicId, paper, { historyMode: "push" });
+    },
+    [loadTopicWorkspace],
+  );
+
+  const handleOpenTopicFromHome = useCallback(
+    async (topicId: string) => {
+      setMainView("reader");
+      await loadTopicWorkspace(topicId, null, { historyMode: "push" });
+    },
+    [loadTopicWorkspace],
+  );
 
   const handleGoBack = useCallback(() => {
     const curEntry = navIndexRef.current >= 0 ? navStackRef.current[navIndexRef.current] : null;
+    if (mainView === "library" && (!currentTopicRef.current || !activePaperRef.current)) {
+      handleGoHome();
+      return;
+    }
     // If user opened Library/Tree directly without pushing a library entry, return straight to Reader
     if (mainView !== "reader" && curEntry?.kind !== "library") {
       setMainView("reader");
       return;
     }
     if (navIndexRef.current <= 0) {
-      setMainView("reader");
+      handleGoHome();
       return;
     }
     syncCurrentHistoryPage(Math.max(1, currentPageRef.current));
     window.history.back();
-  }, [mainView, syncCurrentHistoryPage]);
+  }, [handleGoHome, mainView, syncCurrentHistoryPage]);
 
   const handleToggleLibrary = useCallback(() => {
     setMainView((prev) => (prev === "library" ? "reader" : "library"));
@@ -943,8 +1076,9 @@ export function App() {
       setActiveTab("recommend");
       setMainView("reader");
       await loadTopicWorkspace(result.topic.id, result.seed_paper, {
-        historyMode: hadActivePaper ? "push" : "replace",
+        historyMode: hadActivePaper || navIndexRef.current >= 0 ? "push" : "replace",
       });
+      void refreshHomeOverview();
     } catch (err) {
       const message = err instanceof Error ? err.message : "导入失败，请稍后重试";
       setSeedError(message);
@@ -1022,13 +1156,21 @@ export function App() {
     const currentMatches = topicId && item.topic_ids.includes(topicId);
     const targetTopic = currentMatches
       ? currentTopicRef.current
-      : topics.find((t) => item.topic_ids.includes(t.id)) ?? currentTopicRef.current;
+      : topics.find((t) => item.topic_ids.includes(t.id)) ??
+        currentTopicRef.current ??
+        topics[0] ??
+        null;
 
     if (targetTopic && targetTopic.id !== currentTopicRef.current?.id) {
       await loadTopicWorkspace(targetTopic.id, item, { historyMode: "push" });
       return;
     }
-    await handleOpenPaper(item);
+    if (targetTopic) {
+      await handleOpenPaper(item);
+      return;
+    }
+    // Fallback if somehow no topic is loaded yet
+    handleGoHome();
   };
 
   const handlePageChange = useCallback(
@@ -1439,56 +1581,122 @@ export function App() {
     );
   }
 
-  if (!currentTopic || !activePaper) {
+  if (mainView === "library" && (!currentTopic || !activePaper)) {
     return (
-      <div className="relative min-h-screen bg-[#FAF9F6]">
-        <div className="fixed top-4 right-5 flex items-center gap-3 text-[12.5px] text-[#8C877E]">
-          {authStatus.display_name && (
-            <span className="text-[#6E6A63]">{authStatus.display_name}</span>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              setSettingsInitialFocus("llm");
-              setSettingsOpen(true);
-            }}
-            className="hover:text-[#1B1A18] transition-colors"
-          >
-            设置
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleLogout()}
-            className="hover:text-[#8F3A2B] transition-colors"
-          >
-            退出
-          </button>
-        </div>
+      <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#FAF9F6]">
+        <header className="h-12 shrink-0 bg-[#FAF9F6] border-b border-[#E6E2DA] px-5 flex items-center justify-between select-none z-20">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={handleGoHome}
+              className="font-paper-serif text-[15px] tracking-wide text-[#1B1A18] hover:text-[#5C5852] transition-colors"
+              title="返回书房主页"
+            >
+              PaperReader
+            </button>
+            <span className="h-3.5 w-px bg-[#E0DCD3]" aria-hidden="true" />
+            <button
+              type="button"
+              onClick={handleGoHome}
+              className="flex items-center gap-1 px-1.5 py-1 text-[12.5px] text-[#5C5852] hover:text-[#1B1A18] hover:bg-[#F2EFE8] rounded-md transition-colors"
+            >
+              <span aria-hidden="true">←</span>
+              <span>书房主页</span>
+            </button>
+          </div>
+          <div className="flex items-center gap-3 text-[12.5px] text-[#5C5852]">
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsInitialFocus("llm");
+                setSettingsOpen(true);
+              }}
+              className="px-2 py-1 rounded-md hover:text-[#1B1A18] hover:bg-[#F2EFE8] transition-colors"
+            >
+              设置
+            </button>
+          </div>
+        </header>
 
-        <SeedDropZone
-          onSubmit={async (payload) => {
-            try {
-              await handleImportSeed(payload);
-            } catch {
-              // error already captured in seedError
-            }
-          }}
-          isSubmitting={isImportingSeed}
-          errorMessage={seedError}
-        />
+        <main className="flex-1 min-h-0">
+          <LibraryView
+            topics={topics}
+            activePaperId={null}
+            favoriteOverrides={favoriteOverrides}
+            onOpenPaper={(paper) => void handleOpenPaperFromLibrary(paper)}
+            onToggleFavorite={(paper) => handleToggleFavorite(paper)}
+            onBackToReader={handleGoHome}
+          />
+        </main>
 
         <SettingsModal
           open={settingsOpen}
           initialFocus={settingsInitialFocus}
-          allowSeedSection={false}
           authStatus={authStatus}
           onAuthStatusChange={setAuthStatus}
           onLogout={handleLogout}
           onClose={() => setSettingsOpen(false)}
           onImportNewSeed={handleImportSeed}
-          onWeightsUpdated={() => {}}
+          onWeightsUpdated={() => {
+            void refreshHomeOverview();
+          }}
         />
+
+        {quietToast && (
+          <div
+            role="status"
+            className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-md bg-[#1B1A18] text-[#FAF9F6] text-[12.5px] shadow-[0_6px_20px_rgba(27,26,24,0.16)]"
+          >
+            {quietToast}
+          </div>
+        )}
       </div>
+    );
+  }
+
+  if (mainView === "home" || !currentTopic || !activePaper) {
+    return (
+      <>
+        <HomeView
+          home={homeOverview}
+          loading={homeLoading}
+          displayName={authStatus.display_name}
+          isImportingSeed={isImportingSeed}
+          seedError={seedError}
+          onImportSeed={handleImportSeed}
+          onOpenPaper={(topicId, paper) => void handleOpenPaperFromHome(topicId, paper)}
+          onOpenTopic={(topicId) => void handleOpenTopicFromHome(topicId)}
+          onOpenLibrary={handleOpenLibraryFromHome}
+          onOpenSettings={() => {
+            setSettingsInitialFocus("llm");
+            setSettingsOpen(true);
+          }}
+          onRefreshHome={() => void refreshHomeOverview()}
+        />
+
+        <SettingsModal
+          open={settingsOpen}
+          initialFocus={settingsInitialFocus}
+          allowSeedSection={topics.length > 0}
+          authStatus={authStatus}
+          onAuthStatusChange={setAuthStatus}
+          onLogout={handleLogout}
+          onClose={() => setSettingsOpen(false)}
+          onImportNewSeed={handleImportSeed}
+          onWeightsUpdated={() => {
+            void refreshHomeOverview();
+          }}
+        />
+
+        {quietToast && (
+          <div
+            role="status"
+            className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-md bg-[#1B1A18] text-[#FAF9F6] text-[12.5px] shadow-[0_6px_20px_rgba(27,26,24,0.16)]"
+          >
+            {quietToast}
+          </div>
+        )}
+      </>
     );
   }
 
@@ -1577,6 +1785,7 @@ export function App() {
         isUpdatingStatus={isUpdatingStatus}
         isSwitchingAnchor={isSwitchingAnchor}
         sidebarOpen={effectiveSidebarOpen}
+        onGoHome={handleGoHome}
         onGoBack={handleGoBack}
         onSelectTopic={(topicId) => {
           setMainView("reader");

@@ -16,6 +16,7 @@ from app.db import (
 )
 from app.identifiers import parse_identifier
 from app.pdf_extract import extract_pdf_hints
+from app.recommender_config import RecommenderConfigStore
 from app.venues import load_venue_config, resolve_venue_tier
 
 _SURVEY_RE = re.compile(r"\b(?:survey|review|tutorial|overview)\b", re.IGNORECASE)
@@ -68,6 +69,7 @@ async def import_seed_paper(
     goal: str | None = None,
     pdf_bytes: bytes | None = None,
     pdf_filename: str | None = None,
+    config_store: RecommenderConfigStore | None = None,
 ) -> dict[str, Any]:
     warnings: list[str] = []
 
@@ -266,6 +268,17 @@ async def import_seed_paper(
     assert topic_row is not None and seed_row is not None
     backward_papers = [_format_paper_out(serialize_paper_row(r)) for r in backward_rows]
     forward_papers = [_format_paper_out(serialize_paper_row(r)) for r in forward_rows]
+
+    # Sync seed and curated local frontier into persistent growing DAG tree
+    from app.services.tree_service import seed_topic_tree
+
+    seed_topic_tree(
+        db=db,
+        settings=settings,
+        config_store=config_store or RecommenderConfigStore(settings.recommender_config_path),
+        topic_id=topic_id,
+        seed_paper_id=paper_id,
+    )
 
     return {
         "topic": dict(topic_row),

@@ -115,6 +115,58 @@ CREATE INDEX IF NOT EXISTS idx_recommendation_logs_topic_anchor
     ON recommendation_logs(topic_id, anchor_paper_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_recommendation_logs_topic_candidate_action
     ON recommendation_logs(topic_id, candidate_paper_id, action);
+
+CREATE TABLE IF NOT EXISTS topic_tree_nodes (
+    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    node_role TEXT NOT NULL DEFAULT 'candidate' CHECK (
+        node_role IN ('current_anchor', 'history_anchor', 'candidate', 'question_leaf')
+    ),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (
+        status IN ('active', 'hidden')
+    ),
+    discovered_from_paper_id TEXT REFERENCES papers(id) ON DELETE SET NULL,
+    direction TEXT CHECK (
+        direction IS NULL OR direction IN ('seed', 'backward', 'forward', 'question')
+    ),
+    question_id TEXT REFERENCES research_questions(id) ON DELETE SET NULL,
+    reason TEXT,
+    root_reached INTEGER NOT NULL DEFAULT 0 CHECK (root_reached IN (0, 1)),
+    frontier_reached INTEGER NOT NULL DEFAULT 0 CHECK (frontier_reached IN (0, 1)),
+    expanded_backward INTEGER NOT NULL DEFAULT 0 CHECK (expanded_backward IN (0, 1)),
+    expanded_forward INTEGER NOT NULL DEFAULT 0 CHECK (expanded_forward IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (topic_id, paper_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_tree_nodes_topic_status
+    ON topic_tree_nodes(topic_id, status, node_role);
+
+CREATE TABLE IF NOT EXISTS topic_tree_edges (
+    topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+    source_paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    target_paper_id TEXT NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    relation_type TEXT NOT NULL CHECK (
+        relation_type IN (
+            'backward_prereq',
+            'forward_advance',
+            'survey',
+            'question_branch',
+            'co_citation'
+        )
+    ),
+    reason TEXT,
+    question_id TEXT REFERENCES research_questions(id) ON DELETE SET NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (topic_id, source_paper_id, target_paper_id, relation_type),
+    CHECK (source_paper_id != target_paper_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_topic_tree_edges_topic_source
+    ON topic_tree_edges(topic_id, source_paper_id);
+CREATE INDEX IF NOT EXISTS idx_topic_tree_edges_topic_target
+    ON topic_tree_edges(topic_id, target_paper_id);
 """
 
 

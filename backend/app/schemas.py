@@ -593,3 +593,145 @@ class AuthProfileUpdateRequest(BaseModel):
     passcode: str | None = Field(default=None, max_length=128)
     disable_passcode: bool = False
     current_passcode: str | None = Field(default=None, max_length=128)
+
+
+TreeNodeRole = Literal["current_anchor", "history_anchor", "candidate", "question_leaf"]
+TreeNodeStatus = Literal["active", "hidden"]
+TreeNodeDirection = Literal["seed", "backward", "forward", "question"]
+TreeExpandDirection = Literal["backward", "forward", "both"]
+TreeNodeAction = Literal["set_anchor", "hide", "restore"]
+
+
+class TopicTreeNodeOut(BaseModel):
+    topic_id: str
+    paper_id: str
+    paper: PaperOut
+    node_role: TreeNodeRole
+    status: TreeNodeStatus
+    discovered_from_paper_id: str | None = None
+    direction: TreeNodeDirection | None = None
+    question_id: str | None = None
+    reason: str | None = None
+    root_reached: bool = False
+    frontier_reached: bool = False
+    expanded_backward: bool = False
+    expanded_forward: bool = False
+    reading_state: ReadingStateOut | None = None
+    reading_status: ReadingStatus | None = None
+    is_favorite: bool = False
+    has_pdf: bool = False
+    has_digest: bool = False
+    created_at: str
+    updated_at: str
+
+
+class TopicTreeEdgeOut(BaseModel):
+    topic_id: str
+    source_paper_id: str
+    target_paper_id: str
+    relation_type: str
+    reason: str | None = None
+    question_id: str | None = None
+    created_at: str
+
+
+class TopicTreeStatsOut(BaseModel):
+    history_anchor_count: int = 0
+    total_nodes: int = 0
+    mastered_count: int = 0
+    candidate_count: int = 0
+    question_count: int = 0
+
+
+class TopicTreeOut(BaseModel):
+    topic: TopicSummary
+    current_anchor_id: str | None = None
+    nodes: list[TopicTreeNodeOut] = Field(default_factory=list)
+    edges: list[TopicTreeEdgeOut] = Field(default_factory=list)
+    questions: list[ResearchQuestionOut] = Field(default_factory=list)
+    hidden_count: int = 0
+    stats: TopicTreeStatsOut
+
+
+class TreeExpandRequest(BaseModel):
+    paper_id: str
+    direction: TreeExpandDirection = "both"
+    limit: int = Field(default=3, ge=1, le=10)
+
+
+class TreeExpandResponseOut(BaseModel):
+    topic_id: str
+    paper_id: str
+    direction: TreeExpandDirection
+    added_node_ids: list[str] = Field(default_factory=list)
+    added_edges_count: int = 0
+    root_reached: bool = False
+    frontier_reached: bool = False
+    warnings: list[str] = Field(default_factory=list)
+    tree: TopicTreeOut
+
+
+class TreeNodeActionRequest(BaseModel):
+    paper_id: str
+    action: TreeNodeAction
+    refill: bool = True
+
+
+class TreeNodeActionResponseOut(BaseModel):
+    topic_id: str
+    paper_id: str
+    action: TreeNodeAction
+    refilled_paper_ids: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    tree: TopicTreeOut
+
+
+class HomeContinuePaperOut(BaseModel):
+    paper: PaperOut
+    topic_id: str
+    topic_name: str
+    reading_status: ReadingStatus | None = None
+    last_page: int = 1
+    updated_at: str | None = None
+    has_digest: bool = False
+    one_liner: str | None = None
+
+
+class HomeSuggestionItemOut(BaseModel):
+    paper: PaperOut
+    topic_id: str
+    topic_name: str
+    direction: str
+    node_role: TreeNodeRole
+    reason: str
+    year: int | None = None
+    venue: str | None = None
+    is_favorite: bool = False
+    reading_status: ReadingStatus | None = None
+    has_digest: bool = False
+
+
+class HomeTopicItemOut(BaseModel):
+    id: str
+    name: str
+    goal: str | None = None
+    anchor_paper_id: str | None = None
+    created_at: str
+    tree_node_count: int = 0
+    mastered_count: int = 0
+    to_read_count: int = 0
+    open_question_count: int = 0
+    candidate_count: int = 0
+
+
+class HomeLibraryCountsOut(BaseModel):
+    favorites: int = 0
+    all: int = 0
+
+
+class HomeOverviewOut(BaseModel):
+    continue_reading: HomeContinuePaperOut | None = None
+    recent_papers: list[HomeContinuePaperOut] = Field(default_factory=list)
+    next_suggestions: list[HomeSuggestionItemOut] = Field(default_factory=list)
+    topics: list[HomeTopicItemOut] = Field(default_factory=list)
+    library_counts: HomeLibraryCountsOut

@@ -129,6 +129,12 @@ def _collect_paper_topic_ids(conn: sqlite3.Connection) -> dict[str, set[str]]:
         _link(row["anchor_paper_id"], row["topic_id"])
         _link(row["candidate_paper_id"], row["topic_id"])
 
+    # 4. Persistent growing tree nodes
+    for row in conn.execute(
+        "SELECT topic_id, paper_id FROM topic_tree_nodes WHERE status = 'active'"
+    ).fetchall():
+        _link(row["paper_id"], row["topic_id"])
+
     return topic_map
 
 

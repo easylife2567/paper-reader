@@ -18,6 +18,7 @@ interface TopBarProps {
   isUpdatingStatus: boolean;
   isSwitchingAnchor: boolean;
   sidebarOpen: boolean;
+  onGoHome: () => void;
   onGoBack: () => void;
   onSelectTopic: (topicId: string) => void;
   onOpenNewSeed: () => void;
@@ -44,6 +45,7 @@ export function TopBar({
   isUpdatingStatus,
   isSwitchingAnchor,
   sidebarOpen,
+  onGoHome,
   onGoBack,
   onSelectTopic,
   onOpenNewSeed,
@@ -79,18 +81,26 @@ export function TopBar({
 
   return (
     <header className="h-12 shrink-0 bg-[#FAF9F6] border-b border-[#E6E2DA] px-4 flex items-center justify-between gap-4 select-none z-20">
-      {/* Left: Topic switcher + Paper title & venue */}
+      {/* Left: Brand home button + Topic switcher + Paper title & venue */}
       <div className="flex items-center gap-3 min-w-0 flex-1">
-        <div className="relative shrink-0" ref={topicMenuRef}>
+        <div className="relative shrink-0 flex items-center gap-0.5" ref={topicMenuRef}>
+          <button
+            type="button"
+            onClick={onGoHome}
+            className="text-[13.5px] font-paper-serif text-[#4C4943] hover:text-[#1B1A18] transition-colors py-1 pr-1"
+            title="返回书房主页"
+          >
+            PaperReader
+          </button>
           <button
             type="button"
             onClick={() => setTopicMenuOpen((v) => !v)}
-            className="flex items-center gap-1.5 text-[13px] font-paper-serif text-[#5C5852] hover:text-[#1B1A18] transition-colors py-1 pr-1"
-            title="切换课题或导入新论文"
+            className="p-1 text-[#8C877E] hover:text-[#1B1A18] hover:bg-[#F2EFE8] rounded-md transition-colors"
+            title="切换研究方向或导入新论文"
+            aria-label="切换研究方向或导入新论文"
           >
-            <span>PaperReader</span>
             <svg
-              className="w-3.5 h-3.5 text-[#8C877E]"
+              className="w-3.5 h-3.5"
               viewBox="0 0 16 16"
               fill="none"
               stroke="currentColor"
@@ -102,6 +112,18 @@ export function TopBar({
 
           {topicMenuOpen && (
             <div className="absolute left-0 top-full mt-1.5 w-72 bg-white border border-[#E6E2DA] rounded-lg shadow-[0_8px_24px_rgba(27,26,24,0.08)] py-1.5 z-40">
+              <div className="pb-1 mb-1 border-b border-[#EFECE5]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTopicMenuOpen(false);
+                    onGoHome();
+                  }}
+                  className="w-full text-left px-3.5 py-2 text-[13px] text-[#4C4943] hover:text-[#1B1A18] hover:bg-[#FAF9F6] transition-colors"
+                >
+                  回到书房主页
+                </button>
+              </div>
               <div className="max-h-60 overflow-y-auto">
                 {topics.map((topic) => {
                   const selected = topic.id === currentTopic.id;

@@ -208,7 +208,16 @@ def test_idempotent_favorite_column_migration_on_legacy_db(tmp_path: Path) -> No
                 "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
         }
-        assert len(tables) == 6
+        assert {
+            "topics",
+            "papers",
+            "citation_edges",
+            "reading_states",
+            "research_questions",
+            "recommendation_logs",
+            "topic_tree_nodes",
+            "topic_tree_edges",
+        } == tables
 
         row = check_conn.execute(
             "SELECT id, title, is_favorite, favorited_at FROM papers WHERE id = 'pap_legacy'"

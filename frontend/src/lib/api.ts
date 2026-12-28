@@ -4,6 +4,7 @@ import type {
   BilingualExportMode,
   BilingualExportStatus,
   FeedbackAction,
+  HomeOverview,
   LLMSettings,
   LibraryFilter,
   LibraryResponse,
@@ -30,6 +31,11 @@ import type {
   TopicRecommendations,
   TopicSummary,
   TopicTimeline,
+  TopicTree,
+  TreeExpandDirection,
+  TreeExpandResponse,
+  TreeNodeAction,
+  TreeNodeActionResponse,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -549,4 +555,62 @@ export async function updateRecommenderSettings(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ weights }),
   });
+}
+
+export async function getHomeOverview(): Promise<HomeOverview> {
+  return requestJson<HomeOverview>("/api/home");
+}
+
+export async function getTopicTree(
+  topicId: string,
+  includeHidden = false,
+): Promise<TopicTree> {
+  const qs = includeHidden ? "?include_hidden=true" : "";
+  return requestJson<TopicTree>(
+    `/api/topics/${encodeURIComponent(topicId)}/tree${qs}`,
+  );
+}
+
+export async function expandTopicTreeNode(
+  topicId: string,
+  payload: {
+    paper_id: string;
+    direction?: TreeExpandDirection;
+    limit?: number;
+  },
+): Promise<TreeExpandResponse> {
+  return requestJson<TreeExpandResponse>(
+    `/api/topics/${encodeURIComponent(topicId)}/tree/expand`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        paper_id: payload.paper_id,
+        direction: payload.direction ?? "both",
+        limit: payload.limit ?? 3,
+      }),
+    },
+  );
+}
+
+export async function applyTopicTreeNodeAction(
+  topicId: string,
+  payload: {
+    paper_id: string;
+    action: TreeNodeAction;
+    refill?: boolean;
+  },
+): Promise<TreeNodeActionResponse> {
+  return requestJson<TreeNodeActionResponse>(
+    `/api/topics/${encodeURIComponent(topicId)}/tree/node-action`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        paper_id: payload.paper_id,
+        action: payload.action,
+        refill: payload.refill ?? true,
+      }),
+    },
+  );
 }

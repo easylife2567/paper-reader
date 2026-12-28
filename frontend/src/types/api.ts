@@ -443,3 +443,137 @@ export interface AuthStatus {
   display_name: string | null;
   email: string | null;
 }
+
+export type TreeNodeRole =
+  | "current_anchor"
+  | "history_anchor"
+  | "candidate"
+  | "question_leaf";
+
+export type TreeNodeStatus = "active" | "hidden";
+export type TreeNodeDirection = "seed" | "backward" | "forward" | "question";
+export type TreeExpandDirection = "backward" | "forward" | "both";
+export type TreeNodeAction = "set_anchor" | "hide" | "restore";
+
+export interface TopicTreeNode {
+  topic_id: string;
+  paper_id: string;
+  paper: Paper;
+  node_role: TreeNodeRole;
+  status: TreeNodeStatus;
+  discovered_from_paper_id: string | null;
+  direction: TreeNodeDirection | null;
+  question_id: string | null;
+  reason: string | null;
+  root_reached: boolean;
+  frontier_reached: boolean;
+  expanded_backward: boolean;
+  expanded_forward: boolean;
+  reading_state: ReadingState | null;
+  reading_status: ReadingStatus | null;
+  is_favorite: boolean;
+  has_pdf: boolean;
+  has_digest: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TopicTreeEdge {
+  topic_id: string;
+  source_paper_id: string;
+  target_paper_id: string;
+  relation_type: string;
+  reason: string | null;
+  question_id: string | null;
+  created_at: string;
+}
+
+export interface TopicTreeStats {
+  history_anchor_count: number;
+  total_nodes: number;
+  mastered_count: number;
+  candidate_count: number;
+  question_count: number;
+}
+
+export interface TopicTree {
+  topic: TopicSummary;
+  current_anchor_id: string | null;
+  nodes: TopicTreeNode[];
+  edges: TopicTreeEdge[];
+  questions: ResearchQuestion[];
+  hidden_count: number;
+  stats: TopicTreeStats;
+}
+
+export interface TreeExpandResponse {
+  topic_id: string;
+  paper_id: string;
+  direction: TreeExpandDirection;
+  added_node_ids: string[];
+  added_edges_count: number;
+  root_reached: boolean;
+  frontier_reached: boolean;
+  warnings: string[];
+  tree: TopicTree;
+}
+
+export interface TreeNodeActionResponse {
+  topic_id: string;
+  paper_id: string;
+  action: TreeNodeAction;
+  refilled_paper_ids: string[];
+  warnings: string[];
+  tree: TopicTree;
+}
+
+export interface HomeContinuePaper {
+  paper: Paper;
+  topic_id: string;
+  topic_name: string;
+  reading_status: ReadingStatus | null;
+  last_page: number;
+  updated_at: string | null;
+  has_digest: boolean;
+  one_liner: string | null;
+}
+
+export interface HomeSuggestionItem {
+  paper: Paper;
+  topic_id: string;
+  topic_name: string;
+  direction: string;
+  node_role: TreeNodeRole;
+  reason: string;
+  year: number | null;
+  venue: string | null;
+  is_favorite: boolean;
+  reading_status: ReadingStatus | null;
+  has_digest: boolean;
+}
+
+export interface HomeTopicItem {
+  id: string;
+  name: string;
+  goal: string | null;
+  anchor_paper_id: string | null;
+  created_at: string;
+  tree_node_count: number;
+  mastered_count: number;
+  to_read_count: number;
+  open_question_count: number;
+  candidate_count: number;
+}
+
+export interface HomeLibraryCounts {
+  favorites: number;
+  all: number;
+}
+
+export interface HomeOverview {
+  continue_reading: HomeContinuePaper | null;
+  recent_papers: HomeContinuePaper[];
+  next_suggestions: HomeSuggestionItem[];
+  topics: HomeTopicItem[];
+  library_counts: HomeLibraryCounts;
+}

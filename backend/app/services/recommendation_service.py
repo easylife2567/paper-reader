@@ -1775,6 +1775,17 @@ async def create_question_branch(
                 items=q_items,
             )
 
+    from app.services.tree_service import sync_question_branch_to_tree
+
+    sync_question_branch_to_tree(
+        db=db,
+        topic_id=topic_id,
+        anchor_paper_id=target_anchor_id,
+        question_id=question_id,
+        question_text=cleaned_text,
+        recommendations=q_items,
+    )
+
     return {
         "question": question,
         "recommendations": q_items,
@@ -1955,6 +1966,7 @@ async def switch_topic_anchor(
         paper_row = conn.execute("SELECT * FROM papers WHERE id = ?", (paper_id,)).fetchone()
         if paper_row is None:
             raise LookupError(f"Paper not found: {paper_id}")
+        previous_anchor_id = topic_row["anchor_paper_id"]
         anchor_paper = serialize_paper_row(paper_row)
 
         conn.execute(
@@ -2086,6 +2098,20 @@ async def switch_topic_anchor(
         include_logs=True,
         write_logs=True,
         enrich_frontier=False,
+        now=now,
+    )
+
+    from app.services.tree_service import sync_anchor_switch_to_tree
+
+    sync_anchor_switch_to_tree(
+        db=db,
+        settings=settings,
+        config_store=config_store,
+        topic_id=topic_id,
+        previous_anchor_id=previous_anchor_id,
+        new_anchor_id=paper_id,
+        backward_items=recommendations.get("backward"),
+        forward_items=recommendations.get("forward"),
         now=now,
     )
 

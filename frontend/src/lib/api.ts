@@ -1,5 +1,6 @@
 import type {
   AnchorSwitchResponse,
+  AuthStatus,
   FeedbackAction,
   LLMSettings,
   Paper,
@@ -45,12 +46,72 @@ async function parseErrorMessage(resp: Response): Promise<string> {
   return `请求失败 (${resp.status})`;
 }
 
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler;
+}
+
 async function requestJson<T>(input: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(input, init);
+  const resp = await fetch(input, {
+    credentials: "include",
+    ...init,
+  });
   if (!resp.ok) {
+    if (resp.status === 401 && !input.startsWith("/api/auth/")) {
+      unauthorizedHandler?.();
+    }
     throw new ApiError(await parseErrorMessage(resp), resp.status);
   }
   return (await resp.json()) as T;
+}
+
+export async function getAuthStatus(): Promise<AuthStatus> {
+  return requestJson<AuthStatus>("/api/auth/status");
+}
+
+export async function setupAuth(payload: {
+  display_name: string;
+  email?: string | null;
+  passcode?: string | null;
+}): Promise<AuthStatus> {
+  return requestJson<AuthStatus>("/api/auth/setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function loginAuth(payload?: {
+  passcode?: string | null;
+  display_name?: string | null;
+  email?: string | null;
+}): Promise<AuthStatus> {
+  return requestJson<AuthStatus>("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
+export async function logoutAuth(): Promise<AuthStatus> {
+  return requestJson<AuthStatus>("/api/auth/logout", {
+    method: "POST",
+  });
+}
+
+export async function updateAuthProfile(payload: {
+  display_name?: string;
+  email?: string | null;
+  passcode?: string | null;
+  disable_passcode?: boolean;
+  current_passcode?: string | null;
+}): Promise<AuthStatus> {
+  return requestJson<AuthStatus>("/api/auth/profile", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function listTopics(): Promise<TopicSummary[]> {

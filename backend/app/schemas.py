@@ -360,3 +360,31 @@ class PaperAskOut(BaseModel):
     question: str
     answer: str
     citations: list[PaperAskCitationOut] = Field(default_factory=list)
+
+
+class AuthStatusOut(BaseModel):
+    initialized: bool
+    authenticated: bool
+    passcode_enabled: bool
+    display_name: str | None = None
+    email: str | None = None
+
+
+class AuthSetupRequest(BaseModel):
+    display_name: str = Field(..., min_length=1, max_length=100)
+    email: str | None = Field(default=None, max_length=200)
+    passcode: str | None = Field(default=None, max_length=128)
+
+
+class AuthLoginRequest(BaseModel):
+    passcode: str | None = Field(default=None, max_length=128)
+    display_name: str | None = Field(default=None, max_length=100)
+    email: str | None = Field(default=None, max_length=200)
+
+
+class AuthProfileUpdateRequest(BaseModel):
+    display_name: str | None = Field(default=None, max_length=100)
+    email: str | None = Field(default=None, max_length=200)
+    passcode: str | None = Field(default=None, max_length=128)
+    disable_passcode: bool = False
+    current_passcode: str | None = Field(default=None, max_length=128)

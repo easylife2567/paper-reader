@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AbstractPaperView } from "./components/AbstractPaperView";
+import { LoginPortal } from "./components/LoginPortal";
 import { PdfReader } from "./components/PdfReader";
 import { SeedDropZone } from "./components/SeedDropZone";
 import { SettingsModal } from "./components/SettingsModal";
@@ -14,6 +15,7 @@ import {
   createTopic,
   fetchPaperPdfFromArxiv,
   generatePaperSummary,
+  getAuthStatus,
   getCachedPaperSummary,
   getPaper,
   getPaperPdfUrl,
@@ -22,6 +24,8 @@ import {
   getTopicTimeline,
   importSeed,
   listTopics,
+  logoutAuth,
+  setUnauthorizedHandler,
   submitRecommendationFeedback,
   switchTopicAnchor,
   translatePaper,
@@ -31,6 +35,7 @@ import {
 } from "./lib/api";
 import { buildQuestionTextFromSelection } from "./lib/format";
 import type {
+  AuthStatus,
   FeedbackAction,
   Paper,
   PaperSummaryCard,
@@ -106,6 +111,9 @@ function isBrowserNavState(value: unknown): value is BrowserNavState {
 }
 
 export function App() {
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [booting, setBooting] = useState(true);
   const [topics, setTopics] = useState<TopicSummary[]>([]);
   const [currentTopic, setCurrentTopic] = useState<TopicSummary | null>(null);
@@ -137,11 +145,13 @@ export function App() {
   const navStackRef = useRef<NavHistoryEntry[]>([]);
   const navIndexRef = useRef(-1);
   const navSeqRef = useRef(0);
+  const authenticatedRef = useRef(false);
 
   currentTopicRef.current = currentTopic;
   activePaperRef.current = activePaper;
   currentPageRef.current = currentPage;
   readingStatesRef.current = readingStates;
+  authenticatedRef.current = Boolean(authStatus?.authenticated);
 
   // Recommendations & timeline
   const [recommendations, setRecommendations] = useState<TopicRecommendations | null>(null);
@@ -435,9 +445,70 @@ export function App() {
     };
   }, [activePaper?.id]);
 
-  // Initial startup flow: prioritize URL query (?topic=&paper=), then localStorage
+  // Startup auth check before touching workspace or URL parameters
   useEffect(() => {
     let cancelled = false;
+    void getAuthStatus()
+      .then((status) => {
+        if (cancelled) return;
+        setAuthStatus(status);
+        setAuthChecked(true);
+        if (!status.authenticated) {
+          setBooting(false);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setAuthStatus({
+          initialized: false,
+          authenticated: false,
+          passcode_enabled: false,
+          display_name: null,
+          email: null,
+        });
+        setAuthChecked(true);
+        setBooting(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Gracefully return to LoginPortal if any business API unexpectedly returns HTTP 401
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      if (!authenticatedRef.current) return;
+      authenticatedRef.current = false;
+      setSettingsOpen(false);
+      setAuthNotice("登录状态已失效，请重新登录");
+      setAuthStatus((prev) =>
+        prev
+          ? { ...prev, authenticated: false }
+          : {
+              initialized: true,
+              authenticated: false,
+              passcode_enabled: true,
+              display_name: null,
+              email: null,
+            },
+      );
+      void getAuthStatus()
+        .then((latest) => {
+          setAuthStatus(latest);
+        })
+        .catch(() => {});
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  // Initial workspace bootstrap after authentication: prioritize URL query (?topic=&paper=), then localStorage
+  useEffect(() => {
+    if (!authChecked || !authStatus?.authenticated) {
+      return;
+    }
+
+    let cancelled = false;
+    setBooting(true);
     const bootstrap = async () => {
       try {
         const allTopics = await listTopics();
@@ -472,6 +543,9 @@ export function App() {
           await loadTopicWorkspace(initialTopic.id, preferredPaper, {
             historyMode: "replace",
           });
+        } else {
+          setCurrentTopic(null);
+          setActivePaper(null);
         }
       } catch {
         // Fall back to cold-start drop zone
@@ -485,7 +559,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [loadTopicWorkspace]);
+  }, [authChecked, authStatus?.authenticated, loadTopicWorkspace]);
 
   // Handle browser Back/Forward (and TopBar ← 返回 via history.back()) without pushing new entries
   useEffect(() => {
@@ -963,9 +1037,64 @@ export function App() {
     setJumpRequest((prev) => ({ page, seq: (prev?.seq ?? 0) + 1 }));
   };
 
+  const handleAuthenticated = (nextStatus: AuthStatus) => {
+    setAuthNotice(null);
+    setBooting(true);
+    setAuthStatus(nextStatus);
+  };
+
+  const handleLogout = async () => {
+    setSettingsOpen(false);
+    setAuthNotice(null);
+    try {
+      const next = await logoutAuth();
+      setAuthStatus(next);
+    } catch {
+      setAuthStatus((prev) =>
+        prev
+          ? { ...prev, authenticated: false }
+          : {
+              initialized: false,
+              authenticated: false,
+              passcode_enabled: false,
+              display_name: null,
+              email: null,
+            },
+      );
+    } finally {
+      setBooting(false);
+    }
+  };
+
+  if (!authChecked) {
+    return (
+      <div className="h-screen flex items-center justify-center bg-[#FAF9F6] font-paper-serif text-[14px] tracking-wide text-[#8C877E]">
+        PaperReader
+      </div>
+    );
+  }
+
+  if (!authStatus || !authStatus.authenticated) {
+    return (
+      <LoginPortal
+        authStatus={
+          authStatus ?? {
+            initialized: false,
+            authenticated: false,
+            passcode_enabled: false,
+            display_name: null,
+            email: null,
+          }
+        }
+        notice={authNotice}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
   if (booting) {
     return (
-      <div className="h-screen flex items-center justify-center bg-[#FAF9F6] text-[13px] text-[#8C877E]">
+      <div className="h-screen flex items-center justify-center bg-[#FAF9F6] font-paper-serif text-[14px] tracking-wide text-[#8C877E]">
         PaperReader
       </div>
     );
@@ -973,17 +1102,54 @@ export function App() {
 
   if (!currentTopic || !activePaper) {
     return (
-      <SeedDropZone
-        onSubmit={async (payload) => {
-          try {
-            await handleImportSeed(payload);
-          } catch {
-            // error already captured in seedError
-          }
-        }}
-        isSubmitting={isImportingSeed}
-        errorMessage={seedError}
-      />
+      <div className="relative min-h-screen bg-[#FAF9F6]">
+        <div className="fixed top-4 right-5 flex items-center gap-3 text-[12.5px] text-[#8C877E]">
+          {authStatus.display_name && (
+            <span className="text-[#6E6A63]">{authStatus.display_name}</span>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setSettingsInitialFocus("llm");
+              setSettingsOpen(true);
+            }}
+            className="hover:text-[#1B1A18] transition-colors"
+          >
+            设置
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleLogout()}
+            className="hover:text-[#8F3A2B] transition-colors"
+          >
+            退出
+          </button>
+        </div>
+
+        <SeedDropZone
+          onSubmit={async (payload) => {
+            try {
+              await handleImportSeed(payload);
+            } catch {
+              // error already captured in seedError
+            }
+          }}
+          isSubmitting={isImportingSeed}
+          errorMessage={seedError}
+        />
+
+        <SettingsModal
+          open={settingsOpen}
+          initialFocus={settingsInitialFocus}
+          allowSeedSection={false}
+          authStatus={authStatus}
+          onAuthStatusChange={setAuthStatus}
+          onLogout={handleLogout}
+          onClose={() => setSettingsOpen(false)}
+          onImportNewSeed={handleImportSeed}
+          onWeightsUpdated={() => {}}
+        />
+      </div>
     );
   }
 
@@ -1006,6 +1172,7 @@ export function App() {
         previousPaper={previousEntry ? { title: previousEntry.title } : null}
         isAnchor={isAnchor}
         readingStatus={currentStatus}
+        displayName={authStatus.display_name}
         isUpdatingStatus={isUpdatingStatus}
         isSwitchingAnchor={isSwitchingAnchor}
         sidebarOpen={sidebarOpen}
@@ -1114,6 +1281,9 @@ export function App() {
       <SettingsModal
         open={settingsOpen}
         initialFocus={settingsInitialFocus}
+        authStatus={authStatus}
+        onAuthStatusChange={setAuthStatus}
+        onLogout={handleLogout}
         onClose={() => setSettingsOpen(false)}
         onImportNewSeed={handleImportSeed}
         onWeightsUpdated={() => {

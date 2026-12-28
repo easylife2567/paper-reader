@@ -234,3 +234,11 @@ export interface PaperAskResponse {
   answer: string;
   citations: PaperAskCitation[];
 }
+
+export interface AuthStatus {
+  initialized: boolean;
+  authenticated: boolean;
+  passcode_enabled: boolean;
+  display_name: string | null;
+  email: string | null;
+}

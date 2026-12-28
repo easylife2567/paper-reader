@@ -12,8 +12,10 @@ __pycache__/
 *.sqlite3
 .env
 .env.local
+data/
 data/pdfs/
 data/cache/
 data/llm_settings.json
 data/recommender_config.json
+data/profile.json
 .DS_Store

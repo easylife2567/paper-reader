@@ -16,6 +16,7 @@ class Settings:
     recommender_config_path: Path | None = None
     cache_dir: Path | None = None
     llm_settings_path: Path | None = None
+    profile_path: Path | None = None
     max_citations_per_side: int = 25
     http_timeout_seconds: float = 15.0
     openalex_mailto: str | None = None
@@ -31,6 +32,12 @@ class Settings:
         if self.llm_settings_path is not None:
             return self.llm_settings_path
         return self.db_path.parent / "llm_settings.json"
+
+    @property
+    def resolved_profile_path(self) -> Path:
+        if self.profile_path is not None:
+            return self.profile_path
+        return self.db_path.parent / "profile.json"
 
 
 def get_settings() -> Settings:
@@ -64,6 +71,13 @@ def get_settings() -> Settings:
         else (db_path.parent / "llm_settings.json")
     )
 
+    raw_profile_cfg = os.getenv("PAPERREADER_PROFILE_PATH")
+    profile_path = (
+        Path(raw_profile_cfg).expanduser().resolve()
+        if raw_profile_cfg
+        else (db_path.parent / "profile.json")
+    )
+
     max_citations = int(os.getenv("PAPERREADER_MAX_CITATIONS", "25"))
     timeout = float(os.getenv("PAPERREADER_HTTP_TIMEOUT", "15.0"))
     mailto = os.getenv("PAPERREADER_OPENALEX_MAILTO")
@@ -75,6 +89,7 @@ def get_settings() -> Settings:
         recommender_config_path=recommender_config_path,
         cache_dir=cache_dir,
         llm_settings_path=llm_settings_path,
+        profile_path=profile_path,
         max_citations_per_side=max_citations,
         http_timeout_seconds=timeout,
         openalex_mailto=mailto,

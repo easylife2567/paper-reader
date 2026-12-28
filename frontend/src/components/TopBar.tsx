@@ -10,6 +10,7 @@ interface TopBarProps {
   previousPaper: { title: string } | null;
   isAnchor: boolean;
   readingStatus: ReadingStatus;
+  displayName?: string | null;
   isUpdatingStatus: boolean;
   isSwitchingAnchor: boolean;
   sidebarOpen: boolean;
@@ -29,6 +30,7 @@ export function TopBar({
   previousPaper,
   isAnchor,
   readingStatus,
+  displayName,
   isUpdatingStatus,
   isSwitchingAnchor,
   sidebarOpen,
@@ -230,7 +232,7 @@ export function TopBar({
           type="button"
           onClick={onOpenSettings}
           className="p-1.5 text-[#6E6A63] hover:text-[#1B1A18] hover:bg-[#F2EFE8] rounded-md transition-colors"
-          title="设置"
+          title={displayName ? `设置与本地档案 · ${displayName}` : "设置"}
           aria-label="设置"
         >
           <svg

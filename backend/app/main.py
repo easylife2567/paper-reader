@@ -5,9 +5,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 import httpx
 
 from app.clients.academic import AcademicAPIError, AcademicClient
@@ -18,6 +18,10 @@ from app.recommender_config import RecommenderConfigStore
 from app.schemas import (
     AnchorSwitchRequest,
     AnchorSwitchResponse,
+    AuthLoginRequest,
+    AuthProfileUpdateRequest,
+    AuthSetupRequest,
+    AuthStatusOut,
     CitationStats,
     LLMSettingsOut,
     LLMSettingsUpdate,
@@ -53,6 +57,13 @@ from app.services.ai_service import (
     generate_paper_summary,
     get_cached_paper_summary,
     translate_paper_content,
+)
+from app.services.auth_service import (
+    SESSION_COOKIE_NAME,
+    SESSION_HEADER_NAME,
+    SESSION_TTL_SECONDS,
+    AuthError,
+    AuthService,
 )
 from app.services.pdf_service import (
     PDFDownloadError,
@@ -95,6 +106,7 @@ def create_app(
     recommender_config_store: RecommenderConfigStore | None = None,
     llm_settings_store: LLMSettingsStore | None = None,
     llm_client: LLMClient | None = None,
+    auth_service: AuthService | None = None,
     pdf_download_transport: httpx.AsyncBaseTransport | None = None,
     now_provider: Callable[[], datetime] | None = None,
 ) -> FastAPI:
@@ -114,6 +126,7 @@ def create_app(
         llm_store,
         timeout=max(app_settings.http_timeout_seconds, 45.0),
     )
+    auth = auth_service or AuthService(app_settings.resolved_profile_path)
     clock = now_provider or (lambda: datetime.now(timezone.utc))
 
     @asynccontextmanager
@@ -130,8 +143,23 @@ def create_app(
     app.state.recommender_config = rec_store
     app.state.llm_settings_store = llm_store
     app.state.llm_client = llm
+    app.state.auth_service = auth
     app.state.pdf_download_transport = pdf_download_transport
     app.state.now_provider = clock
+
+    @app.middleware("http")
+    async def local_passcode_guard(request: Request, call_next: Callable[..., Any]):
+        path = request.url.path
+        if (
+            request.method != "OPTIONS"
+            and path.startswith("/api/")
+            and path != "/api/health"
+            and not path.startswith("/api/auth/")
+        ):
+            svc: AuthService = app.state.auth_service
+            if svc.is_passcode_required() and not svc.is_request_authenticated(request):
+                return JSONResponse(status_code=401, content={"detail": "请先登录"})
+        return await call_next(request)
 
     app.add_middleware(
         CORSMiddleware,
@@ -139,6 +167,7 @@ def create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=[SESSION_HEADER_NAME],
     )
 
     def get_db() -> Database:
@@ -159,15 +188,102 @@ def create_app(
     def get_llm_client() -> LLMClient:
         return app.state.llm_client
 
+    def get_auth_service() -> AuthService:
+        return app.state.auth_service
+
     def get_pdf_transport() -> httpx.AsyncBaseTransport | None:
         return app.state.pdf_download_transport
 
     def get_now() -> datetime:
         return app.state.now_provider()
 
+    def _attach_session_cookie(response: Response, token: str) -> None:
+        response.set_cookie(
+            key=SESSION_COOKIE_NAME,
+            value=token,
+            httponly=True,
+            samesite="lax",
+            path="/",
+            max_age=SESSION_TTL_SECONDS,
+        )
+        response.headers[SESSION_HEADER_NAME] = token
+
     @app.get("/api/health")
     def health() -> dict[str, str]:
         return {"status": "ok", "service": "paperreader"}
+
+    @app.get("/api/auth/status", response_model=AuthStatusOut)
+    def get_auth_status(
+        request: Request,
+        svc: AuthService = Depends(get_auth_service),
+    ) -> dict[str, Any]:
+        return svc.get_status(request)
+
+    @app.post("/api/auth/setup", response_model=AuthStatusOut)
+    def post_auth_setup(
+        payload: AuthSetupRequest,
+        response: Response,
+        svc: AuthService = Depends(get_auth_service),
+    ) -> dict[str, Any]:
+        try:
+            status_out, token = svc.setup(
+                display_name=payload.display_name,
+                email=payload.email,
+                passcode=payload.passcode,
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        _attach_session_cookie(response, token)
+        return status_out
+
+    @app.post("/api/auth/login", response_model=AuthStatusOut)
+    def post_auth_login(
+        response: Response,
+        payload: AuthLoginRequest | None = None,
+        svc: AuthService = Depends(get_auth_service),
+    ) -> dict[str, Any]:
+        req = payload or AuthLoginRequest()
+        try:
+            status_out, token = svc.login(
+                passcode=req.passcode,
+                display_name=req.display_name,
+                email=req.email,
+                email_provided="email" in req.model_fields_set,
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        _attach_session_cookie(response, token)
+        return status_out
+
+    @app.post("/api/auth/logout", response_model=AuthStatusOut)
+    def post_auth_logout(
+        request: Request,
+        response: Response,
+        svc: AuthService = Depends(get_auth_service),
+    ) -> dict[str, Any]:
+        status_out = svc.logout(request)
+        response.delete_cookie(key=SESSION_COOKIE_NAME, path="/", samesite="lax")
+        return status_out
+
+    @app.put("/api/auth/profile", response_model=AuthStatusOut)
+    def put_auth_profile(
+        payload: AuthProfileUpdateRequest,
+        request: Request,
+        svc: AuthService = Depends(get_auth_service),
+    ) -> dict[str, Any]:
+        try:
+            return svc.update_profile(
+                request=request,
+                display_name=payload.display_name,
+                email=payload.email,
+                email_provided="email" in payload.model_fields_set,
+                passcode=payload.passcode,
+                passcode_provided="passcode" in payload.model_fields_set,
+                disable_passcode=payload.disable_passcode,
+                current_passcode=payload.current_passcode,
+            )
+        except AuthError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     @app.get("/api/settings/venues", response_model=VenueSettingsResponse)
     def get_venue_settings(cfg: Settings = Depends(get_app_settings)) -> dict[str, Any]:

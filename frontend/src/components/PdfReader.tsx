@@ -240,7 +240,7 @@ export function PdfReader({
     setCurrentPage(safeStart);
     setPageInput(String(safeStart));
 
-    const loadingTask = getDocument({ url: pdfUrl });
+    const loadingTask = getDocument({ url: pdfUrl, withCredentials: true });
 
     loadingTask.promise
       .then(async (doc) => {

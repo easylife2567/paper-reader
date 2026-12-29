@@ -11,10 +11,15 @@ import {
 import { getTopicTree } from "../lib/api";
 import {
   formatAuthors,
-  formatReadingStatus,
-  formatTreeNodeRole,
+  formatBilingualText,
+  formatEdgeRelationBilingual,
+  formatReadingStatusBilingual,
+  formatTreeNodeRoleBilingual,
   formatYearVenue,
   isReadStatus,
+  TREE_DIRECTION_BILINGUAL,
+  TREE_ENDPOINT_BILINGUAL,
+  type BilingualLabel,
 } from "../lib/format";
 import type {
   Paper,
@@ -69,6 +74,76 @@ interface YearColumnMeta {
   nodeCount: number;
 }
 
+export interface WorldBounds {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+}
+
+export interface ViewportSize {
+  width: number;
+  height: number;
+}
+
+/**
+ * Pure clamping function that keeps the visible literature tree within comfortable
+ * viewport margins so users can never pan or scroll the canvas into empty void.
+ */
+export function clampViewportOffset(
+  offset: { x: number; y: number },
+  scale: number,
+  bounds: WorldBounds,
+  viewportSize: ViewportSize,
+): { x: number; y: number } {
+  const vw = viewportSize.width;
+  const vh = viewportSize.height;
+  if (vw <= 0 || vh <= 0 || scale <= 0) {
+    return { x: Math.round(offset.x), y: Math.round(offset.y) };
+  }
+
+  const contentW = Math.max(0, bounds.maxX - bounds.minX) * scale;
+  const contentH = Math.max(0, bounds.maxY - bounds.minY) * scale;
+
+  // Comfortable safe margin so edge cards can always be comfortably centered/inspected,
+  // while guaranteeing meaningful tree content remains visible inside the viewport.
+  const padX = Math.min(180, Math.max(36, Math.round(vw * 0.16)));
+  const padTop = Math.min(110, Math.max(28, Math.round(vh * 0.12)));
+  const padBottom = Math.min(190, Math.max(48, Math.round(vh * 0.22)));
+
+  let minOffsetX: number;
+  let maxOffsetX: number;
+  if (contentW + padX * 2 >= vw) {
+    minOffsetX = vw - padX - bounds.maxX * scale;
+    maxOffsetX = padX - bounds.minX * scale;
+  } else {
+    minOffsetX = padX - bounds.minX * scale;
+    maxOffsetX = vw - padX - bounds.maxX * scale;
+  }
+
+  let minOffsetY: number;
+  let maxOffsetY: number;
+  if (contentH + padTop + padBottom >= vh) {
+    minOffsetY = vh - padBottom - bounds.maxY * scale;
+    maxOffsetY = padTop - bounds.minY * scale;
+  } else {
+    minOffsetY = padTop - bounds.minY * scale;
+    maxOffsetY = vh - padBottom - bounds.maxY * scale;
+  }
+
+  const loX = Math.min(minOffsetX, maxOffsetX);
+  const hiX = Math.max(minOffsetX, maxOffsetX);
+  const loY = Math.min(minOffsetY, maxOffsetY);
+  const hiY = Math.max(minOffsetY, maxOffsetY);
+
+  const clampedX = Math.min(Math.max(offset.x, loX), hiX);
+  const clampedY = Math.min(Math.max(offset.y, loY), hiY);
+  return {
+    x: Math.round(clampedX),
+    y: Math.round(clampedY),
+  };
+}
+
 interface PositionedEdge {
   key: string;
   /** Earlier / prerequisite / origin node (arrow tail) */
@@ -76,7 +151,7 @@ interface PositionedEdge {
   /** Later / citing / derived node (arrow head) */
   toId: string;
   relationType: string;
-  relationLabel: string;
+  relationBilingual: BilingualLabel;
   reason: string | null;
   pathD: string;
   labelX: number;
@@ -160,25 +235,6 @@ function getEdgeRelationPriority(relationType: string): number {
       return 2;
     default:
       return 1;
-  }
-}
-
-function formatEdgeRelationChip(relationType?: string | null): string {
-  switch (relationType) {
-    case "backward_prereq":
-    case "backward":
-      return "前置依赖";
-    case "forward_advance":
-    case "forward":
-      return "后续改进";
-    case "survey":
-      return "综述概括";
-    case "co_citation":
-      return "共同引用";
-    case "question_branch":
-      return "疑问分支";
-    default:
-      return "相关脉络";
   }
 }
 
@@ -862,7 +918,7 @@ export function LiteratureTreeView({
       fromId: string;
       toId: string;
       relationType: string;
-      relationLabel: string;
+      relationBilingual: BilingualLabel;
       reason: string | null;
       geom: EdgeGeometry;
       dashed: boolean;
@@ -1044,7 +1100,7 @@ export function LiteratureTreeView({
         fromId: edge.fromId,
         toId: edge.toId,
         relationType: edge.relationType,
-        relationLabel: formatEdgeRelationChip(edge.relationType),
+        relationBilingual: formatEdgeRelationBilingual(edge.relationType),
         reason: edge.reason,
         geom,
         dashed,
@@ -1093,7 +1149,7 @@ export function LiteratureTreeView({
         fromId: de.fromId,
         toId: de.toId,
         relationType: de.relationType,
-        relationLabel: de.relationLabel,
+        relationBilingual: de.relationBilingual,
         reason: de.reason,
         pathD,
         labelX: g.labelX,
@@ -1109,9 +1165,13 @@ export function LiteratureTreeView({
       ? finalPosById.get(currentAnchorId) ?? null
       : null;
 
+    let contentMinX = Infinity;
+    let contentMaxX = -Infinity;
     let contentMinY = Infinity;
     let contentMaxY = -Infinity;
     for (const pn of finalNodes) {
+      contentMinX = Math.min(contentMinX, pn.x);
+      contentMaxX = Math.max(contentMaxX, pn.x + pn.w);
       contentMinY = Math.min(contentMinY, pn.y);
       contentMaxY = Math.max(contentMaxY, pn.y + pn.h);
     }
@@ -1124,8 +1184,8 @@ export function LiteratureTreeView({
       canvasWidth,
       canvasHeight,
       contentBounds: {
-        minX: CANVAS_PAD_X,
-        maxX: canvasWidth - CANVAS_PAD_X,
+        minX: Number.isFinite(contentMinX) ? contentMinX : CANVAS_PAD_X,
+        maxX: Number.isFinite(contentMaxX) ? contentMaxX : canvasWidth - CANVAS_PAD_X,
         minY: Math.min(contentMinY, extraMinY + topOverflow),
         maxY: Math.max(contentMaxY, extraMaxY + topOverflow),
       },
@@ -1134,24 +1194,90 @@ export function LiteratureTreeView({
     };
   }, [tree, visibleNodes, currentAnchorId]);
 
+  const contentBoundsRef = useRef<WorldBounds | null>(null);
+  contentBoundsRef.current = layout?.contentBounds ?? null;
+
+  const clampOffsetForViewport = useCallback(
+    (
+      rawOffset: { x: number; y: number },
+      targetScale: number,
+      explicitBounds?: WorldBounds | null,
+    ): { x: number; y: number } => {
+      const bounds = explicitBounds ?? contentBoundsRef.current;
+      const viewport = viewportRef.current;
+      if (!bounds || !viewport) {
+        return { x: Math.round(rawOffset.x), y: Math.round(rawOffset.y) };
+      }
+      const rect = viewport.getBoundingClientRect();
+      return clampViewportOffset(rawOffset, targetScale, bounds, {
+        width: rect.width,
+        height: rect.height,
+      });
+    },
+    [],
+  );
+
+  const commitViewport = useCallback(
+    (
+      rawOffset: { x: number; y: number },
+      targetScale?: number,
+      explicitBounds?: WorldBounds | null,
+    ) => {
+      const nextScale =
+        targetScale !== undefined ? clampScale(targetScale) : scaleRef.current;
+      const clamped = clampOffsetForViewport(rawOffset, nextScale, explicitBounds);
+      scaleRef.current = nextScale;
+      offsetRef.current = clamped;
+      setScale(nextScale);
+      setOffset(clamped);
+    },
+    [clampOffsetForViewport],
+  );
+
+  // Re-clamp viewport whenever the container resizes
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      const bounds = contentBoundsRef.current;
+      if (!bounds) return;
+      const clamped = clampOffsetForViewport(
+        offsetRef.current,
+        scaleRef.current,
+        bounds,
+      );
+      if (clamped.x !== offsetRef.current.x || clamped.y !== offsetRef.current.y) {
+        offsetRef.current = clamped;
+        setOffset(clamped);
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [clampOffsetForViewport, layout !== null]);
+
   const focusNodeById = useCallback(
     (paperId: string, opts?: { targetScale?: number; select?: boolean }) => {
       if (!layout || !viewportRef.current) return;
       const targetPos = layout.posById.get(paperId);
       if (!targetPos) return;
       const rect = viewportRef.current.getBoundingClientRect();
-      const nextScale = clampScale(opts?.targetScale ?? Math.max(scaleRef.current, 0.85));
+      const nextScale = clampScale(
+        opts?.targetScale ?? Math.max(scaleRef.current, 0.85),
+      );
       triggerSmoothViewport();
-      setScale(nextScale);
-      setOffset({
-        x: Math.round(rect.width / 2 - targetPos.cx * nextScale),
-        y: Math.round(rect.height * 0.44 - targetPos.cy * nextScale),
-      });
+      commitViewport(
+        {
+          x: Math.round(rect.width / 2 - targetPos.cx * nextScale),
+          y: Math.round(rect.height * 0.44 - targetPos.cy * nextScale),
+        },
+        nextScale,
+        layout.contentBounds,
+      );
       if (opts?.select) {
         setSelectedId(paperId);
       }
     },
-    [layout, triggerSmoothViewport],
+    [layout, triggerSmoothViewport, commitViewport],
   );
 
   const focusAnchor = useCallback(
@@ -1160,13 +1286,16 @@ export function LiteratureTreeView({
       const rect = viewportRef.current.getBoundingClientRect();
       const nextScale = clampScale(targetScale ?? 0.9);
       triggerSmoothViewport();
-      setScale(nextScale);
-      setOffset({
-        x: Math.round(rect.width / 2 - layout.anchorCenterX * nextScale),
-        y: Math.round(rect.height * 0.45 - layout.anchorCenterY * nextScale),
-      });
+      commitViewport(
+        {
+          x: Math.round(rect.width / 2 - layout.anchorCenterX * nextScale),
+          y: Math.round(rect.height * 0.45 - layout.anchorCenterY * nextScale),
+        },
+        nextScale,
+        layout.contentBounds,
+      );
     },
-    [layout, triggerSmoothViewport],
+    [layout, triggerSmoothViewport, commitViewport],
   );
 
   const fitEntireTree = useCallback(() => {
@@ -1188,25 +1317,32 @@ export function LiteratureTreeView({
     const centerX = (layout.contentBounds.minX + layout.contentBounds.maxX) / 2;
     const centerY = (layout.contentBounds.minY + layout.contentBounds.maxY) / 2;
     triggerSmoothViewport();
-    setScale(fitScale);
-    setOffset({
-      x: Math.round(rect.width / 2 - centerX * fitScale),
-      y: Math.round(rect.height * 0.47 - centerY * fitScale),
-    });
-  }, [layout, triggerSmoothViewport]);
+    commitViewport(
+      {
+        x: Math.round(rect.width / 2 - centerX * fitScale),
+        y: Math.round(rect.height * 0.47 - centerY * fitScale),
+      },
+      fitScale,
+      layout.contentBounds,
+    );
+  }, [layout, triggerSmoothViewport, commitViewport]);
 
   const focusColumn = useCallback(
     (col: YearColumnMeta) => {
-      if (!viewportRef.current) return;
+      if (!viewportRef.current || !layout) return;
       const rect = viewportRef.current.getBoundingClientRect();
       const curScale = scaleRef.current;
       triggerSmoothViewport();
-      setOffset({
-        x: Math.round(rect.width / 2 - col.centerX * curScale),
-        y: Math.round(rect.height * 0.45 - col.centerY * curScale),
-      });
+      commitViewport(
+        {
+          x: Math.round(rect.width / 2 - col.centerX * curScale),
+          y: Math.round(rect.height * 0.45 - col.centerY * curScale),
+        },
+        curScale,
+        layout.contentBounds,
+      );
     },
-    [triggerSmoothViewport],
+    [layout, triggerSmoothViewport, commitViewport],
   );
 
   // Auto-fit once per topic load + compensate viewport offset when tree reflows (e.g. new earlier column added)
@@ -1249,19 +1385,26 @@ export function LiteratureTreeView({
     }
 
     const prev = prevRefAnchorRef.current;
+    const curScale = scaleRef.current;
+    let nextRaw = offsetRef.current;
     if (prev && prev.topicId === topicId) {
       const trackedPos = layout.posById.get(prev.paperId);
       if (trackedPos) {
         const dx = trackedPos.cx - prev.cx;
         const dy = trackedPos.cy - prev.cy;
         if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
-          const curScale = scaleRef.current;
-          setOffset((curOffset) => ({
-            x: Math.round(curOffset.x - dx * curScale),
-            y: Math.round(curOffset.y - dy * curScale),
-          }));
+          nextRaw = {
+            x: Math.round(offsetRef.current.x - dx * curScale),
+            y: Math.round(offsetRef.current.y - dy * curScale),
+          };
         }
       }
+    }
+
+    const clamped = clampOffsetForViewport(nextRaw, curScale, layout.contentBounds);
+    if (clamped.x !== offsetRef.current.x || clamped.y !== offsetRef.current.y) {
+      offsetRef.current = clamped;
+      setOffset(clamped);
     }
 
     if (refPaperId && refPos) {
@@ -1272,7 +1415,15 @@ export function LiteratureTreeView({
         cy: refPos.cy,
       };
     }
-  }, [layout, topicId, selectedId, currentAnchorId, fitEntireTree, focusAnchor]);
+  }, [
+    layout,
+    topicId,
+    selectedId,
+    currentAnchorId,
+    fitEntireTree,
+    focusAnchor,
+    clampOffsetForViewport,
+  ]);
 
   const zoomAtClientPoint = useCallback(
     (nextScaleRaw: number, focalClient?: { x: number; y: number }) => {
@@ -1292,17 +1443,14 @@ export function LiteratureTreeView({
       const cy = focalClient ? focalClient.y - rect.top : rect.height / 2;
       const ratio = nextScale / prevScale;
       const prevOffset = offsetRef.current;
-      const nextOffset = {
+      const rawNextOffset = {
         x: Math.round(cx - (cx - prevOffset.x) * ratio),
         y: Math.round(cy - (cy - prevOffset.y) * ratio),
       };
 
-      scaleRef.current = nextScale;
-      offsetRef.current = nextOffset;
-      setScale(nextScale);
-      setOffset(nextOffset);
+      commitViewport(rawNextOffset, nextScale);
     },
-    [],
+    [commitViewport],
   );
 
   const handleZoomStep = (delta: number) => {
@@ -1310,7 +1458,7 @@ export function LiteratureTreeView({
     zoomAtClientPoint(scaleRef.current + delta);
   };
 
-  // Native non-passive wheel listener: reliable cursor-centered zoom (both plain wheel & Ctrl/Cmd+wheel)
+  // Native non-passive wheel listener: cursor-centered zoom + clamped horizontal trackpad swipe
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
@@ -1323,10 +1471,40 @@ export function LiteratureTreeView({
       event.preventDefault();
       event.stopPropagation();
 
-      // Normalize deltaY across pixel / line / page modes
+      let deltaX = event.deltaX;
       let deltaY = event.deltaY;
-      if (event.deltaMode === 1) deltaY *= 28;
-      else if (event.deltaMode === 2) deltaY *= 320;
+      if (event.deltaMode === 1) {
+        deltaX *= 28;
+        deltaY *= 28;
+      } else if (event.deltaMode === 2) {
+        deltaX *= 320;
+        deltaY *= 320;
+      }
+
+      // Dedicated horizontal two-finger swipe: clamped pan without triggering browser Back/Forward
+      if (
+        !event.ctrlKey &&
+        !event.metaKey &&
+        Math.abs(deltaX) > Math.abs(deltaY) &&
+        Math.abs(deltaX) > 1
+      ) {
+        setSmoothTransition(false);
+        const clamped = clampOffsetForViewport(
+          {
+            x: offsetRef.current.x - deltaX,
+            y: offsetRef.current.y,
+          },
+          scaleRef.current,
+        );
+        if (
+          clamped.x !== offsetRef.current.x ||
+          clamped.y !== offsetRef.current.y
+        ) {
+          offsetRef.current = clamped;
+          setOffset(clamped);
+        }
+        return;
+      }
 
       if (Math.abs(deltaY) < 0.01) return;
 
@@ -1346,7 +1524,7 @@ export function LiteratureTreeView({
     return () => {
       el.removeEventListener("wheel", handleNativeWheel);
     };
-  }, [zoomAtClientPoint, layout !== null]);
+  }, [zoomAtClientPoint, clampOffsetForViewport, layout !== null]);
 
   // Pointer drag pan with movement threshold (>5px); never clears selection on drag release
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
@@ -1385,10 +1563,13 @@ export function LiteratureTreeView({
       }
     }
 
-    const nextOffset = {
-      x: Math.round(drag.originX + dx),
-      y: Math.round(drag.originY + dy),
-    };
+    const nextOffset = clampOffsetForViewport(
+      {
+        x: drag.originX + dx,
+        y: drag.originY + dy,
+      },
+      scaleRef.current,
+    );
     offsetRef.current = nextOffset;
     setOffset(nextOffset);
   };
@@ -1774,7 +1955,7 @@ export function LiteratureTreeView({
           setSelectedId(null);
           setHiddenDrawerOpen(false);
         }}
-        className={`relative flex-1 min-h-0 overflow-hidden select-none touch-none ${
+        className={`relative flex-1 min-h-0 overflow-hidden select-none touch-none overscroll-none ${
           isDragging ? "cursor-grabbing" : "cursor-grab"
         }`}
         style={{
@@ -1926,7 +2107,8 @@ export function LiteratureTreeView({
             const isBusy = busyPaperId === node.paper_id;
             const isNewlyGrown = highlightedSet.has(node.paper_id);
             const read = isReadStatus(node.reading_status);
-            const statusText = formatReadingStatus(node.reading_status);
+            const statusBilingual = formatReadingStatusBilingual(node.reading_status);
+            const roleBilingual = formatTreeNodeRoleBilingual(role);
             const fav = resolveFavorite(node.paper, favoriteOverrides);
             const questionText = node.question_id
               ? questionMap.get(node.question_id) ?? null
@@ -2005,21 +2187,28 @@ export function LiteratureTreeView({
                 }}
                 className={`group absolute rounded-lg px-3.5 py-2.5 flex flex-col justify-between transition-[opacity,border-color,box-shadow,background-color] duration-200 cursor-pointer ${cardSurfaceClass} ${relationRingClass}`}
               >
-                {/* Quiet tucked endpoint badges along top edge so channels remain unobstructed */}
+                {/* Quiet tucked bilingual endpoint badges along top edge so channels remain unobstructed */}
                 {node.root_reached && (
                   <span
-                    title="已达根基：暂无更早相关文献"
+                    title="已达根基 · Root：暂无更早相关文献"
                     className="pointer-events-auto absolute -top-2.5 left-3 px-1.5 py-[2px] rounded-full bg-[#F4F1EA] border border-[#DDD7CC] text-[9.5px] leading-none text-[#7A756D] whitespace-nowrap"
                   >
-                    ← 根基
+                    ← {TREE_ENDPOINT_BILINGUAL.root.zh}
+                    <span className="ml-0.5 text-[8.5px] text-[#9E988E]">
+                      · {TREE_ENDPOINT_BILINGUAL.root.en}
+                    </span>
                   </span>
                 )}
                 {node.frontier_reached && (
                   <span
-                    title="已达前沿：暂无更新相关文献"
+                    title="已达前沿 · Frontier：暂无更新相关文献"
                     className="pointer-events-auto absolute -top-2.5 right-3 px-1.5 py-[2px] rounded-full bg-[#F4F1EA] border border-[#DDD7CC] text-[9.5px] leading-none text-[#7A756D] whitespace-nowrap"
                   >
-                    前沿 →
+                    {TREE_ENDPOINT_BILINGUAL.frontier.zh}
+                    <span className="ml-0.5 text-[8.5px] text-[#9E988E]">
+                      · {TREE_ENDPOINT_BILINGUAL.frontier.en}
+                    </span>{" "}
+                    →
                   </span>
                 )}
 
@@ -2071,24 +2260,35 @@ export function LiteratureTreeView({
                         : "group-hover:opacity-0 group-focus-within:opacity-0"
                     }`}
                   >
-                    <span className="truncate tabular-nums">
+                    <span className="truncate tabular-nums min-w-0">
                       {formatYearVenue(node.paper)}
                     </span>
-                    <span className="shrink-0 text-[10.5px] text-[#9B968D]">
-                      {isUpstreamNeighbor
-                        ? "承接自"
+                    {(() => {
+                      const badge: BilingualLabel | null = isUpstreamNeighbor
+                        ? TREE_DIRECTION_BILINGUAL.upstream
                         : isDownstreamNeighbor
-                          ? "演进至"
+                          ? TREE_DIRECTION_BILINGUAL.downstream
                           : isReadingNow
-                            ? "正在看"
-                            : statusText
-                              ? statusText
-                              : isCurrentAnchor
-                                ? "当前锚点"
-                                : isHistoryAnchor
-                                  ? "历史锚点"
-                                  : null}
-                    </span>
+                            ? { zh: "在读", en: "Reading" }
+                            : statusBilingual
+                              ? statusBilingual
+                              : roleBilingual;
+                      if (!badge) return null;
+                      const badgeTone = isUpstreamNeighbor
+                        ? "text-[#8C5A3C]"
+                        : isDownstreamNeighbor
+                          ? "text-[#3C5E73]"
+                          : "text-[#8C877E]";
+                      return (
+                        <span
+                          className={`shrink-0 max-w-[132px] truncate text-[10px] ${badgeTone}`}
+                          title={formatBilingualText(badge)}
+                        >
+                          {badge.zh}
+                          <span className="text-[9px] opacity-75"> · {badge.en}</span>
+                        </span>
+                      );
+                    })()}
                   </div>
 
                   <div
@@ -2185,20 +2385,25 @@ export function LiteratureTreeView({
             );
           })}
 
-          {/* Floating quiet Chinese relation chips on focused edge midpoints */}
-          {focusedEdgesForLabels.map(({ edge, kind }) => (
-            <div
-              key={`chip-${edge.key}-${kind}`}
-              style={{ left: edge.labelX, top: edge.labelY }}
-              className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 px-2 py-[2px] rounded-full text-[10.5px] leading-tight whitespace-nowrap bg-[#FAF9F6]/96 border shadow-[0_2px_8px_rgba(27,26,24,0.06)] ${
-                kind === "upstream"
-                  ? "text-[#8C5A3C] border-[#D9C6B8]"
-                  : "text-[#3C5E73] border-[#BDD0DC]"
-              }`}
-            >
-              {edge.relationLabel}
-            </div>
-          ))}
+          {/* Floating quiet bilingual relation chips on focused edge midpoints */}
+          {focusedEdgesForLabels.map(({ edge, kind }) => {
+            const compactEn =
+              edge.relationBilingual.compactEn ?? edge.relationBilingual.en;
+            return (
+              <div
+                key={`chip-${edge.key}-${kind}`}
+                style={{ left: edge.labelX, top: edge.labelY }}
+                className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 px-2 py-[2px] rounded-full text-[10px] leading-tight whitespace-nowrap bg-[#FAF9F6]/96 border shadow-[0_2px_8px_rgba(27,26,24,0.06)] ${
+                  kind === "upstream"
+                    ? "text-[#8C5A3C] border-[#D9C6B8]"
+                    : "text-[#3C5E73] border-[#BDD0DC]"
+                }`}
+              >
+                <span>{edge.relationBilingual.zh}</span>
+                <span className="ml-1 text-[9px] opacity-75">· {compactEn}</span>
+              </div>
+            );
+          })}
         </div>
 
         {/* Bottom-left detail inspector (with clickable 承接自 / 演进至 dual lists) or minimal legend */}
@@ -2211,15 +2416,34 @@ export function LiteratureTreeView({
             >
               <div className="flex items-center justify-between gap-3 text-[11.5px] text-[#8C877E]">
                 <div className="flex items-center gap-2 min-w-0 truncate">
-                  <span>
-                    {formatTreeNodeRole(inspectedNode.node_role)}
-                    {inspectedNode.reading_status
-                      ? ` · ${formatReadingStatus(inspectedNode.reading_status)}`
-                      : ""}
-                    {inspectedNode.has_digest ? " · 已生成精读" : ""}
-                  </span>
+                  {(() => {
+                    const roleBi = formatTreeNodeRoleBilingual(inspectedNode.node_role);
+                    const statusBi = formatReadingStatusBilingual(
+                      inspectedNode.reading_status,
+                    );
+                    return (
+                      <span className="truncate">
+                        <span className="text-[#5C5852]">{roleBi.zh}</span>
+                        <span className="text-[10.5px] text-[#9E988E]">
+                          {" "}
+                          · {roleBi.en}
+                        </span>
+                        {statusBi && (
+                          <>
+                            <span className="mx-1.5 text-[#D4CFC6]">/</span>
+                            <span className="text-[#5C5852]">{statusBi.zh}</span>
+                            <span className="text-[10.5px] text-[#9E988E]">
+                              {" "}
+                              · {statusBi.en}
+                            </span>
+                          </>
+                        )}
+                        {inspectedNode.has_digest ? " · 已生成精读" : ""}
+                      </span>
+                    );
+                  })()}
                   {selectedId === inspectedNode.paper_id && (
-                    <span className="text-[10.5px] text-[#6E6A63] bg-[#EFECE5] px-1.5 py-[1px] rounded">
+                    <span className="shrink-0 text-[10.5px] text-[#6E6A63] bg-[#EFECE5] px-1.5 py-[1px] rounded">
                       已锁定 · Esc 取消
                     </span>
                   )}
@@ -2263,13 +2487,20 @@ export function LiteratureTreeView({
               {(focusRelations.upstreamEdges.length > 0 ||
                 focusRelations.downstreamEdges.length > 0) && (
                 <div className="mt-3 pt-2.5 border-t border-[#ECE8E0] grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  {/* 承接自（上游） */}
+                  {/* 承接自 · Upstream */}
                   <div className="min-w-0">
                     <p
                       className="text-[11px] font-medium mb-1.5"
                       style={{ color: UPSTREAM_COLOR }}
                     >
-                      ← 承接自（上游 {focusRelations.upstreamEdges.length} 篇）
+                      ← {TREE_DIRECTION_BILINGUAL.upstream.zh}
+                      <span className="text-[10px] font-normal opacity-80">
+                        {" "}
+                        · {TREE_DIRECTION_BILINGUAL.upstream.en}
+                      </span>
+                      <span className="ml-1 text-[10.5px] font-normal opacity-80 tabular-nums">
+                        （{focusRelations.upstreamEdges.length} 篇）
+                      </span>
                     </p>
                     {focusRelations.upstreamEdges.length > 0 ? (
                       <ul className="space-y-1">
@@ -2289,10 +2520,14 @@ export function LiteratureTreeView({
                                 <p className="text-[11.5px] text-[#2A2825] group-hover:text-[#1B1A18] leading-snug line-clamp-1 font-paper-serif">
                                   {targetNode.paper.title}
                                 </p>
-                                <p className="text-[10.5px] text-[#8C877E] tabular-nums">
+                                <p className="text-[10.5px] text-[#8C877E] tabular-nums truncate">
                                   {targetNode.paper.year ?? "未知年份"} ·{" "}
                                   <span style={{ color: UPSTREAM_COLOR }}>
-                                    {edge.relationLabel}
+                                    {edge.relationBilingual.zh}
+                                    <span className="text-[9.5px] opacity-80">
+                                      {" "}
+                                      · {edge.relationBilingual.en}
+                                    </span>
                                   </span>
                                 </p>
                               </button>
@@ -2305,13 +2540,20 @@ export function LiteratureTreeView({
                     )}
                   </div>
 
-                  {/* 演进至（下游） */}
+                  {/* 演进至 · Downstream */}
                   <div className="min-w-0">
                     <p
                       className="text-[11px] font-medium mb-1.5"
                       style={{ color: DOWNSTREAM_COLOR }}
                     >
-                      → 演进至（下游 {focusRelations.downstreamEdges.length} 篇）
+                      → {TREE_DIRECTION_BILINGUAL.downstream.zh}
+                      <span className="text-[10px] font-normal opacity-80">
+                        {" "}
+                        · {TREE_DIRECTION_BILINGUAL.downstream.en}
+                      </span>
+                      <span className="ml-1 text-[10.5px] font-normal opacity-80 tabular-nums">
+                        （{focusRelations.downstreamEdges.length} 篇）
+                      </span>
                     </p>
                     {focusRelations.downstreamEdges.length > 0 ? (
                       <ul className="space-y-1">
@@ -2331,10 +2573,14 @@ export function LiteratureTreeView({
                                 <p className="text-[11.5px] text-[#2A2825] group-hover:text-[#1B1A18] leading-snug line-clamp-1 font-paper-serif">
                                   {targetNode.paper.title}
                                 </p>
-                                <p className="text-[10.5px] text-[#8C877E] tabular-nums">
+                                <p className="text-[10.5px] text-[#8C877E] tabular-nums truncate">
                                   {targetNode.paper.year ?? "未知年份"} ·{" "}
                                   <span style={{ color: DOWNSTREAM_COLOR }}>
-                                    {edge.relationLabel}
+                                    {edge.relationBilingual.zh}
+                                    <span className="text-[9.5px] opacity-80">
+                                      {" "}
+                                      · {edge.relationBilingual.en}
+                                    </span>
                                   </span>
                                 </p>
                               </button>
@@ -2353,15 +2599,24 @@ export function LiteratureTreeView({
             <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11.5px] text-[#7A756D] bg-[#FAF9F6]/94 px-3.5 py-2 rounded-md border border-[#E4DFD6] shadow-[0_2px_10px_rgba(27,26,24,0.03)]">
               <span className="inline-flex items-center gap-1.5">
                 <span className="inline-block w-3 h-2.5 rounded-[2px] bg-[#F3EFE6] border-[1.5px] border-[#1B1A18]" />
-                <span>当前锚点</span>
+                <span>
+                  当前锚点
+                  <span className="text-[10px] text-[#9E988E]"> · Anchor</span>
+                </span>
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="inline-block w-3 h-2.5 rounded-[2px] bg-[#FFFDF9] border border-[#8C877E]" />
-                <span>历史锚点</span>
+                <span>
+                  历史锚点
+                  <span className="text-[10px] text-[#9E988E]"> · History</span>
+                </span>
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="inline-block w-3 h-2.5 rounded-[2px] bg-[#FAF9F6] border border-dashed border-[#A49D92]" />
-                <span>推荐候选</span>
+                <span>
+                  待看
+                  <span className="text-[10px] text-[#9E988E]"> · Candidate</span>
+                </span>
               </span>
               <span className="text-[#D4CFC6]" aria-hidden="true">
                 ·

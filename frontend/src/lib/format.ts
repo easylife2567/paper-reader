@@ -130,3 +130,81 @@ export function buildQuestionTextFromSelection(snippet: string): string {
 export function isApiKeyMissingError(message: string): boolean {
   return message.includes("API Key") || message.includes("API key");
 }
+
+export interface BilingualLabel {
+  zh: string;
+  en: string;
+  compactEn?: string;
+}
+
+const EDGE_RELATION_BILINGUAL_MAP: Record<string, BilingualLabel> = {
+  backward_prereq: { zh: "前置依赖", en: "Prerequisite", compactEn: "Prereq" },
+  backward: { zh: "前置依赖", en: "Prerequisite", compactEn: "Prereq" },
+  forward_advance: { zh: "后续改进", en: "Advance", compactEn: "Advance" },
+  forward: { zh: "后续改进", en: "Advance", compactEn: "Advance" },
+  survey: { zh: "综述概括", en: "Survey", compactEn: "Survey" },
+  co_citation: { zh: "共同引用", en: "Co-citation", compactEn: "Co-cite" },
+  question_branch: { zh: "疑问分支", en: "Question", compactEn: "Question" },
+};
+
+const TREE_NODE_ROLE_BILINGUAL_MAP: Record<TreeNodeRole, BilingualLabel> = {
+  current_anchor: { zh: "当前锚点", en: "Anchor" },
+  history_anchor: { zh: "历史锚点", en: "History" },
+  candidate: { zh: "待看", en: "Candidate" },
+  question_leaf: { zh: "疑问支线", en: "Question" },
+};
+
+const READING_STATUS_BILINGUAL_MAP: Record<string, BilingualLabel> = {
+  mastered: { zh: "已精读", en: "Mastered" },
+  skimmed: { zh: "已略读", en: "Skimmed" },
+  reading: { zh: "在读", en: "Reading" },
+  to_read: { zh: "想读", en: "To Read" },
+  deferred: { zh: "暂难", en: "Deferred" },
+};
+
+export const TREE_DIRECTION_BILINGUAL = {
+  upstream: { zh: "承接自", en: "Upstream" },
+  downstream: { zh: "演进至", en: "Downstream" },
+} as const;
+
+export const TREE_ENDPOINT_BILINGUAL = {
+  root: { zh: "根基", en: "Root" },
+  frontier: { zh: "前沿", en: "Frontier" },
+} as const;
+
+export function formatEdgeRelationBilingual(
+  relationType?: string | null,
+): BilingualLabel {
+  if (!relationType) {
+    return { zh: "相关脉络", en: "Related", compactEn: "Related" };
+  }
+  return (
+    EDGE_RELATION_BILINGUAL_MAP[relationType] ?? {
+      zh: "相关脉络",
+      en: "Related",
+      compactEn: "Related",
+    }
+  );
+}
+
+export function formatTreeNodeRoleBilingual(
+  role?: TreeNodeRole | null,
+): BilingualLabel {
+  if (!role) return { zh: "文献节点", en: "Node" };
+  return TREE_NODE_ROLE_BILINGUAL_MAP[role] ?? { zh: "文献节点", en: "Node" };
+}
+
+export function formatReadingStatusBilingual(
+  status?: ReadingStatus | string | null,
+): BilingualLabel | null {
+  if (!status) return null;
+  return READING_STATUS_BILINGUAL_MAP[status] ?? null;
+}
+
+export function formatBilingualText(
+  label: BilingualLabel,
+  compact = false,
+): string {
+  const en = compact && label.compactEn ? label.compactEn : label.en;
+  return `${label.zh} · ${en}`;
+}

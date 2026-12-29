@@ -1,18 +1,17 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent as ReactWheelEvent,
 } from "react";
 
 import { getTopicTree } from "../lib/api";
 import {
   formatAuthors,
   formatReadingStatus,
-  formatRelationType,
   formatTreeNodeRole,
   formatYearVenue,
   isReadStatus,
@@ -26,20 +25,26 @@ import type {
 } from "../types/api";
 import { FavoriteButton } from "./FavoriteButton";
 
-const ANCHOR_W = 272;
+const ANCHOR_W = 268;
 const ANCHOR_H = 114;
-const CANDIDATE_W = 260;
+const CANDIDATE_W = 256;
 const CANDIDATE_H = 104;
-const QUESTION_W = 252;
+const QUESTION_W = 248;
 const QUESTION_H = 98;
 
-const COL_STRIDE = 356;
-const GAP_Y = 24;
-const CANVAS_PAD_X = 240;
-const CANVAS_PAD_Y = 180;
+const COL_STRIDE = 424;
+const GAP_Y = 28;
+const CANVAS_PAD_X = 280;
+const CANVAS_PAD_Y = 220;
 
-const MIN_SCALE = 0.4;
-const MAX_SCALE = 1.6;
+const MIN_SCALE = 0.35;
+const MAX_SCALE = 1.75;
+const DRAG_THRESHOLD_PX = 5;
+
+const UPSTREAM_COLOR = "#8C5A3C";
+const DOWNSTREAM_COLOR = "#3C5E73";
+const SPINE_COLOR = "#746D63";
+const DEFAULT_EDGE_COLOR = "#A49D92";
 
 interface PositionedNode {
   node: TopicTreeNode;
@@ -58,16 +63,24 @@ interface YearColumnMeta {
   label: string;
   year: number | null;
   centerX: number;
+  centerY: number;
+  minY: number;
+  maxY: number;
   nodeCount: number;
 }
 
 interface PositionedEdge {
   key: string;
+  /** Earlier / prerequisite / origin node (arrow tail) */
   fromId: string;
+  /** Later / citing / derived node (arrow head) */
   toId: string;
   relationType: string;
+  relationLabel: string;
   reason: string | null;
   pathD: string;
+  labelX: number;
+  labelY: number;
   dashed: boolean;
   isMainSpine: boolean;
   isQuestion: boolean;
@@ -98,7 +111,7 @@ interface LiteratureTreeViewProps {
 }
 
 function clampScale(val: number): number {
-  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Number(val.toFixed(2))));
+  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, Number(val.toFixed(3))));
 }
 
 function resolveFavorite(
@@ -134,6 +147,41 @@ function getRolePriority(role: TreeNodeRole): number {
   }
 }
 
+function getEdgeRelationPriority(relationType: string): number {
+  switch (relationType) {
+    case "survey":
+      return 5;
+    case "question_branch":
+      return 4;
+    case "backward_prereq":
+    case "forward_advance":
+      return 3;
+    case "co_citation":
+      return 2;
+    default:
+      return 1;
+  }
+}
+
+function formatEdgeRelationChip(relationType?: string | null): string {
+  switch (relationType) {
+    case "backward_prereq":
+    case "backward":
+      return "前置依赖";
+    case "forward_advance":
+    case "forward":
+      return "后续改进";
+    case "survey":
+      return "综述概括";
+    case "co_citation":
+      return "共同引用";
+    case "question_branch":
+      return "疑问分支";
+    default:
+      return "相关脉络";
+  }
+}
+
 function getNodeQuietReason(node: TopicTreeNode): string {
   const reason = node.reason?.trim();
   if (reason) return reason;
@@ -149,6 +197,61 @@ function getNodeQuietReason(node: TopicTreeNode): string {
   if (node.direction === "backward") return "当前脉络的前置基础文献候选。";
   if (node.direction === "forward") return "当前脉络的后续演进文献候选。";
   return "与当前研究方向相关的精选候选文献。";
+}
+
+/**
+ * Resolve backend edge (source=explorer, target=discovered) into canonical
+ * chronological evolution flow (fromId=earlier/prerequisite -> toId=later/citing).
+ */
+function resolveChronologicalFlow(
+  sourceId: string,
+  targetId: string,
+  relationType: string,
+  nodeMap: Map<string, TopicTreeNode>,
+): { fromId: string; toId: string } {
+  if (
+    relationType === "backward_prereq" ||
+    relationType === "backward" ||
+    relationType === "survey" ||
+    relationType === "co_citation"
+  ) {
+    // Explorer (source) cites/builds on prerequisite (target) => target -> source
+    return { fromId: targetId, toId: sourceId };
+  }
+  if (relationType === "forward_advance" || relationType === "forward") {
+    // Follow-up (target) cites/improves on explorer (source) => source -> target
+    return { fromId: sourceId, toId: targetId };
+  }
+  if (relationType === "question_branch") {
+    const sy = nodeMap.get(sourceId)?.paper.year ?? null;
+    const ty = nodeMap.get(targetId)?.paper.year ?? null;
+    if (sy !== null && ty !== null && ty < sy) {
+      return { fromId: targetId, toId: sourceId };
+    }
+    return { fromId: sourceId, toId: targetId };
+  }
+  const sy = nodeMap.get(sourceId)?.paper.year ?? null;
+  const ty = nodeMap.get(targetId)?.paper.year ?? null;
+  if (sy !== null && ty !== null && ty < sy) {
+    return { fromId: targetId, toId: sourceId };
+  }
+  return { fromId: sourceId, toId: targetId };
+}
+
+function cubicMidpoint(
+  x1: number,
+  y1: number,
+  c1x: number,
+  c1y: number,
+  c2x: number,
+  c2y: number,
+  x2: number,
+  y2: number,
+): { x: number; y: number } {
+  return {
+    x: 0.125 * x1 + 0.375 * c1x + 0.375 * c2x + 0.125 * x2,
+    y: 0.125 * y1 + 0.375 * c1y + 0.375 * c2y + 0.125 * y2,
+  };
 }
 
 export function LiteratureTreeView({
@@ -183,17 +286,47 @@ export function LiteratureTreeView({
   const [hiddenLoading, setHiddenLoading] = useState(false);
   const [restoringPaperId, setRestoringPaperId] = useState<string | null>(null);
 
-  // Pan & zoom state
-  const [scale, setScale] = useState(0.92);
+  // Pan & zoom state (with refs for smooth native non-passive wheel & anchor compensation)
+  const [scale, setScale] = useState(0.9);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
+  const [smoothTransition, setSmoothTransition] = useState(false);
+
+  const scaleRef = useRef(scale);
+  const offsetRef = useRef(offset);
+  scaleRef.current = scale;
+  offsetRef.current = offset;
+
+  const smoothTimerRef = useRef<number | null>(null);
+  const triggerSmoothViewport = useCallback(() => {
+    if (smoothTimerRef.current !== null) {
+      window.clearTimeout(smoothTimerRef.current);
+    }
+    setSmoothTransition(true);
+    smoothTimerRef.current = window.setTimeout(() => {
+      setSmoothTransition(false);
+      smoothTimerRef.current = null;
+    }, 260);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (smoothTimerRef.current !== null) {
+        window.clearTimeout(smoothTimerRef.current);
+      }
+    };
+  }, []);
+
   const dragOriginRef = useRef<{
     pointerId: number;
     startX: number;
     startY: number;
     originX: number;
     originY: number;
+    hasDragged: boolean;
+    captured: boolean;
   } | null>(null);
+  const suppressClickRef = useRef(false);
 
   const topicId = tree?.topic.id ?? null;
   const currentAnchorId = tree?.current_anchor_id ?? null;
@@ -202,7 +335,7 @@ export function LiteratureTreeView({
     [highlightedPaperIds],
   );
 
-  // Close hidden drawer when topic changes or hidden count drops to 0
+  // Reset per-topic UI state
   useEffect(() => {
     setHiddenDrawerOpen(false);
     setHiddenNodes([]);
@@ -216,6 +349,26 @@ export function LiteratureTreeView({
       setHiddenNodes([]);
     }
   }, [tree]);
+
+  // Press Escape to unlock selected node and close hidden drawer
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        (activeEl.tagName === "INPUT" ||
+          activeEl.tagName === "TEXTAREA" ||
+          activeEl.isContentEditable)
+      ) {
+        return;
+      }
+      setSelectedId(null);
+      setHiddenDrawerOpen(false);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
 
   const loadHiddenNodes = useCallback(async () => {
     if (!topicId) return;
@@ -288,6 +441,7 @@ export function LiteratureTreeView({
         return true;
       }
       if (n.paper_id === activePaperId) return true;
+      if (n.paper_id === selectedId) return true;
       if (highlightedSet.has(n.paper_id)) return true;
       if (
         n.reading_status === "mastered" ||
@@ -309,17 +463,17 @@ export function LiteratureTreeView({
     collapseUnreadBranches,
     currentAnchorId,
     activePaperId,
+    selectedId,
     highlightedSet,
   ]);
 
-  // Year-column layered DAG layout with barycenter crossing reduction
+  // Year-column layered DAG layout with directed chronological flow & corridor routing
   const layout = useMemo(() => {
     if (!tree || visibleNodes.length === 0) return null;
 
     const visibleIdSet = new Set(visibleNodes.map((n) => n.paper_id));
     const nodeMap = new Map(visibleNodes.map((n) => [n.paper_id, n]));
 
-    // Build visible edges & undirected adjacency for barycenter crossing minimization
     const activeEdges: TopicTreeEdge[] = tree.edges.filter(
       (e) =>
         visibleIdSet.has(e.source_paper_id) &&
@@ -399,7 +553,6 @@ export function LiteratureTreeView({
       colOfPaper.set(n.paper_id, idx);
     }
 
-    // Initial deterministic sort per column: anchors centered, others by priority + title
     const centerBiasSort = (list: TopicTreeNode[]): TopicTreeNode[] => {
       const sorted = [...list].sort((a, b) => {
         const pa = getRolePriority(a.node_role);
@@ -407,7 +560,6 @@ export function LiteratureTreeView({
         if (pa !== pb) return pa - pb;
         return a.paper.title.localeCompare(b.paper.title);
       });
-      // Place highest-priority items (anchors) toward the vertical center of the column
       const centered: TopicTreeNode[] = [];
       let placeTop = false;
       for (const item of sorted) {
@@ -427,7 +579,7 @@ export function LiteratureTreeView({
       columns[i] = centerBiasSort(columns[i]);
     }
 
-    // 2. Barycenter sweeping from anchor column outward (2 passes) to reduce edge crossings
+    // 2. Barycenter sweeping (2 passes) to reduce edge crossings
     const yOrderMap = new Map<string, number>();
     const assignColumnY = (colIdx: number, preferNeighborCenter: boolean) => {
       const list = columns[colIdx];
@@ -435,7 +587,8 @@ export function LiteratureTreeView({
 
       const dims = list.map((n) => getNodeDimensions(n.node_role));
       const totalH =
-        dims.reduce((acc, d) => acc + d.h, 0) + GAP_Y * Math.max(0, list.length - 1);
+        dims.reduce((acc, d) => acc + d.h, 0) +
+        GAP_Y * Math.max(0, list.length - 1);
 
       let centerShift = 0;
       if (preferNeighborCenter) {
@@ -444,7 +597,12 @@ export function LiteratureTreeView({
           const nbs = neighborsMap.get(n.paper_id);
           if (!nbs) continue;
           for (const nbId of nbs) {
-            if (colOfPaper.get(nbId) !== colIdx && yOrderMap.has(nbId)) {
+            const nbCol = colOfPaper.get(nbId);
+            if (
+              nbCol !== undefined &&
+              Math.abs(nbCol - colIdx) === 1 &&
+              yOrderMap.has(nbId)
+            ) {
               neighborYs.push(yOrderMap.get(nbId)!);
             }
           }
@@ -452,8 +610,7 @@ export function LiteratureTreeView({
         if (neighborYs.length > 0) {
           const avg =
             neighborYs.reduce((sum, v) => sum + v, 0) / neighborYs.length;
-          // Mildly pull sparse columns toward their neighbors while staying near spine
-          centerShift = Math.max(-220, Math.min(220, avg * 0.65));
+          centerShift = Math.max(-160, Math.min(160, avg * 0.5));
         }
       }
 
@@ -470,12 +627,14 @@ export function LiteratureTreeView({
         ? colOfPaper.get(currentAnchorId)!
         : Math.floor(columns.length / 2);
 
-    // Seed initial Y positions for all columns
     for (let i = 0; i < columns.length; i++) {
       assignColumnY(i, false);
     }
 
-    const reorderColumnByBarycenter = (colIdx: number, refSide: "left" | "right" | "both") => {
+    const reorderColumnByBarycenter = (
+      colIdx: number,
+      refSide: "left" | "right" | "both",
+    ) => {
       const list = columns[colIdx];
       if (list.length <= 1) return;
 
@@ -522,7 +681,7 @@ export function LiteratureTreeView({
       assignColumnY(anchorColIdx, false);
     }
 
-    // 3. Final coordinates in raw space (colIdx * COL_STRIDE, yOrderMap)
+    // 3. Final coordinates in raw space
     const rawNodes: PositionedNode[] = [];
     for (let colIdx = 0; colIdx < columns.length; colIdx++) {
       const colCenterX = colIdx * COL_STRIDE;
@@ -555,8 +714,6 @@ export function LiteratureTreeView({
 
     const shiftX = -minX + CANVAS_PAD_X;
     const shiftY = -minY + CANVAS_PAD_Y;
-    const canvasWidth = maxX - minX + CANVAS_PAD_X * 2;
-    const canvasHeight = maxY - minY + CANVAS_PAD_Y * 2;
 
     const positionedNodes: PositionedNode[] = rawNodes.map((rn) => ({
       ...rn,
@@ -567,100 +724,92 @@ export function LiteratureTreeView({
     }));
 
     const posById = new Map(positionedNodes.map((pn) => [pn.node.paper_id, pn]));
+    const nodesByCol: PositionedNode[][] = columnDefs.map(() => []);
+    for (const pn of positionedNodes) {
+      nodesByCol[pn.colIdx].push(pn);
+    }
 
-    const yearColumns: YearColumnMeta[] = columnDefs.map((def, idx) => ({
-      colIdx: idx,
-      key: def.key,
-      label: def.label,
-      year: def.year,
-      centerX: idx * COL_STRIDE + shiftX,
-      nodeCount: columns[idx].length,
-    }));
+    const yearColumns: YearColumnMeta[] = columnDefs.map((def, idx) => {
+      const list = nodesByCol[idx];
+      let cMinY = Infinity;
+      let cMaxY = -Infinity;
+      for (const pn of list) {
+        cMinY = Math.min(cMinY, pn.y);
+        cMaxY = Math.max(cMaxY, pn.y + pn.h);
+      }
+      if (!Number.isFinite(cMinY)) {
+        cMinY = CANVAS_PAD_Y;
+        cMaxY = CANVAS_PAD_Y + ANCHOR_H;
+      }
+      return {
+        colIdx: idx,
+        key: def.key,
+        label: def.label,
+        year: def.year,
+        centerX: idx * COL_STRIDE + shiftX,
+        centerY: (cMinY + cMaxY) / 2,
+        minY: cMinY,
+        maxY: cMaxY,
+        nodeCount: list.length,
+      };
+    });
 
-    // 4. Build deduplicated smooth SVG Bezier edges
-    const seenEdgePairs = new Set<string>();
-    const positionedEdges: PositionedEdge[] = [];
+    // 4. Directed deduplication preserving canonical chronological flow (fromId -> toId)
+    const directedEdgesMap = new Map<
+      string,
+      { fromId: string; toId: string; relationType: string; reason: string | null }
+    >();
 
-    const addVisualEdge = (
-      fromId: string,
-      toId: string,
+    const registerDirectedEdge = (
+      sourceId: string,
+      targetId: string,
       relationType: string,
       reason: string | null,
     ) => {
-      const a = posById.get(fromId);
-      const b = posById.get(toId);
-      if (!a || !b) return;
+      if (sourceId === targetId) return;
+      if (!posById.has(sourceId) || !posById.has(targetId)) return;
 
-      const pairKey = fromId < toId ? `${fromId}|${toId}` : `${toId}|${fromId}`;
-      if (seenEdgePairs.has(pairKey)) return;
-      seenEdgePairs.add(pairKey);
-
-      const isQuestion =
-        relationType === "question_branch" ||
-        a.node.node_role === "question_leaf" ||
-        b.node.node_role === "question_leaf";
-      const bothAnchors =
-        (a.node.node_role === "current_anchor" ||
-          a.node.node_role === "history_anchor") &&
-        (b.node.node_role === "current_anchor" ||
-          b.node.node_role === "history_anchor");
-      const dashed =
-        isQuestion ||
-        (!bothAnchors &&
-          (a.node.node_role === "candidate" || b.node.node_role === "candidate"));
-
-      let pathD: string;
-      if (a.colIdx === b.colIdx) {
-        // Same-year column arc: curve smoothly along right or left outer side
-        const top = a.cy <= b.cy ? a : b;
-        const bottom = a.cy <= b.cy ? b : a;
-        const useRight = a.colIdx >= anchorColIdx;
-        const x1 = useRight ? top.x + top.w : top.x;
-        const x2 = useRight ? bottom.x + bottom.w : bottom.x;
-        const arcOffset = useRight ? 42 : -42;
-        const cx = (useRight ? Math.max(x1, x2) : Math.min(x1, x2)) + arcOffset;
-        pathD = `M ${x1} ${top.cy} C ${cx} ${top.cy}, ${cx} ${bottom.cy}, ${x2} ${bottom.cy}`;
-      } else {
-        const left = a.colIdx < b.colIdx ? a : b;
-        const right = a.colIdx < b.colIdx ? b : a;
-        const x1 = left.x + left.w;
-        const y1 = left.cy;
-        const x2 = right.x;
-        const y2 = right.cy;
-        const colSpan = right.colIdx - left.colIdx;
-        if (colSpan === 1) {
-          const mx = (x1 + x2) / 2;
-          pathD = `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`;
-        } else {
-          // Multi-column span: gently arch slightly away from center line to avoid passing over middle cards
-          const midY = (y1 + y2) / 2;
-          const arch = midY <= shiftY ? -42 : 42;
-          const c1x = x1 + (x2 - x1) * 0.32;
-          const c2x = x1 + (x2 - x1) * 0.68;
-          pathD = `M ${x1} ${y1} C ${c1x} ${y1 + arch}, ${c2x} ${y2 + arch}, ${x2} ${y2}`;
-        }
-      }
-
-      positionedEdges.push({
-        key: `edge:${pairKey}`,
-        fromId,
-        toId,
+      const { fromId, toId } = resolveChronologicalFlow(
+        sourceId,
+        targetId,
         relationType,
-        reason,
-        pathD,
-        dashed,
-        isMainSpine: bothAnchors,
-        isQuestion,
-      });
+        nodeMap,
+      );
+      const dirKey = `${fromId}->${toId}`;
+      const existing = directedEdgesMap.get(dirKey);
+      if (!existing) {
+        directedEdgesMap.set(dirKey, { fromId, toId, relationType, reason });
+        return;
+      }
+      if (
+        getEdgeRelationPriority(relationType) >
+        getEdgeRelationPriority(existing.relationType)
+      ) {
+        directedEdgesMap.set(dirKey, {
+          fromId,
+          toId,
+          relationType,
+          reason: reason || existing.reason,
+        });
+      } else if (!existing.reason && reason) {
+        directedEdgesMap.set(dirKey, { ...existing, reason });
+      }
     };
 
     for (const e of activeEdges) {
-      addVisualEdge(e.source_paper_id, e.target_paper_id, e.relation_type, e.reason);
+      registerDirectedEdge(
+        e.source_paper_id,
+        e.target_paper_id,
+        e.relation_type,
+        e.reason,
+      );
     }
-    // Fallback for any node with discovered_from_paper_id lacking an explicit edge
     for (const n of visibleNodes) {
-      if (n.discovered_from_paper_id && visibleIdSet.has(n.discovered_from_paper_id)) {
-        addVisualEdge(
+      if (
+        n.discovered_from_paper_id &&
+        visibleIdSet.has(n.discovered_from_paper_id)
+      ) {
+        registerDirectedEdge(
           n.discovered_from_paper_id,
           n.paper_id,
           n.direction === "question"
@@ -673,159 +822,643 @@ export function LiteratureTreeView({
       }
     }
 
-    const currentAnchorPos = currentAnchorId ? posById.get(currentAnchorId) ?? null : null;
+    // 5. Route edges with smart collision-avoiding corridors & staggered same-column arcs
+    const sameColLaneCounters = new Map<string, number>();
+    let topCorridorLane = 0;
+    let bottomCorridorLane = 0;
+    let extraMinY = minY + shiftY;
+    let extraMaxY = maxY + shiftY;
+
+    type EdgeGeometry =
+      | {
+          kind: "cubic";
+          x1: number;
+          y1: number;
+          c1x: number;
+          c1y: number;
+          c2x: number;
+          c2y: number;
+          x2: number;
+          y2: number;
+          labelX: number;
+          labelY: number;
+        }
+      | {
+          kind: "corridor";
+          x1: number;
+          y1: number;
+          shoulder: number;
+          p1x: number;
+          p2x: number;
+          corridorY: number;
+          x2: number;
+          y2: number;
+          labelX: number;
+          labelY: number;
+        };
+
+    interface DraftEdge {
+      key: string;
+      fromId: string;
+      toId: string;
+      relationType: string;
+      relationLabel: string;
+      reason: string | null;
+      geom: EdgeGeometry;
+      dashed: boolean;
+      isMainSpine: boolean;
+      isQuestion: boolean;
+    }
+
+    const draftEdges: DraftEdge[] = [];
+
+    const segmentHitsMiddleCards = (
+      startCol: number,
+      endCol: number,
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number,
+    ): boolean => {
+      const lo = Math.min(startCol, endCol);
+      const hi = Math.max(startCol, endCol);
+      const pad = 16;
+      for (let c = lo + 1; c < hi; c++) {
+        for (const pn of nodesByCol[c]) {
+          const t = (pn.cx - x1) / (x2 - x1 || 1);
+          const yAtCol = y1 + (y2 - y1) * t;
+          if (yAtCol >= pn.y - pad && yAtCol <= pn.y + pn.h + pad) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    // Sort edges deterministically so corridor lane assignment is stable
+    const sortedDirectedEdges = Array.from(directedEdgesMap.values()).sort(
+      (a, b) => {
+        const pa = posById.get(a.fromId)!;
+        const pb = posById.get(b.fromId)!;
+        if (pa.colIdx !== pb.colIdx) return pa.colIdx - pb.colIdx;
+        if (pa.cy !== pb.cy) return pa.cy - pb.cy;
+        return a.toId.localeCompare(b.toId);
+      },
+    );
+
+    for (const edge of sortedDirectedEdges) {
+      const fromPos = posById.get(edge.fromId)!;
+      const toPos = posById.get(edge.toId)!;
+      const hasReverseEdge = directedEdgesMap.has(`${edge.toId}->${edge.fromId}`);
+      const mutualOffsetY = hasReverseEdge
+        ? edge.fromId < edge.toId
+          ? -11
+          : 11
+        : 0;
+
+      const isQuestion =
+        edge.relationType === "question_branch" ||
+        fromPos.node.node_role === "question_leaf" ||
+        toPos.node.node_role === "question_leaf";
+      const bothAnchors =
+        (fromPos.node.node_role === "current_anchor" ||
+          fromPos.node.node_role === "history_anchor") &&
+        (toPos.node.node_role === "current_anchor" ||
+          toPos.node.node_role === "history_anchor");
+      const dashed =
+        isQuestion ||
+        edge.relationType === "co_citation" ||
+        (!bothAnchors &&
+          (fromPos.node.node_role === "candidate" ||
+            toPos.node.node_role === "candidate"));
+
+      let geom: EdgeGeometry;
+
+      if (fromPos.colIdx === toPos.colIdx) {
+        // Same-column edge: stagger outer arcs by lane so multiple edges never overlap
+        const useRight = fromPos.colIdx >= anchorColIdx;
+        const laneKey = `${fromPos.colIdx}:${useRight ? "R" : "L"}`;
+        const laneIdx = sameColLaneCounters.get(laneKey) ?? 0;
+        sameColLaneCounters.set(laneKey, laneIdx + 1);
+
+        const baseX1 = useRight ? fromPos.x + fromPos.w : fromPos.x;
+        const baseX2 = useRight ? toPos.x + toPos.w : toPos.x;
+        const x1 = baseX1;
+        const y1 = fromPos.cy + mutualOffsetY;
+        const x2 = useRight ? baseX2 + 5 : baseX2 - 5;
+        const y2 = toPos.cy + mutualOffsetY;
+        const arcOut = (useRight ? 1 : -1) * (34 + laneIdx * 22);
+        const cx = (useRight ? Math.max(x1, x2) : Math.min(x1, x2)) + arcOut;
+
+        const mid = cubicMidpoint(x1, y1, cx, y1, cx, y2, x2, y2);
+        geom = {
+          kind: "cubic",
+          x1,
+          y1,
+          c1x: cx,
+          c1y: y1,
+          c2x: cx,
+          c2y: y2,
+          x2,
+          y2,
+          labelX: mid.x,
+          labelY: mid.y,
+        };
+      } else {
+        const goesRight = fromPos.colIdx < toPos.colIdx;
+        const x1 = goesRight ? fromPos.x + fromPos.w : fromPos.x;
+        const y1 = fromPos.cy + mutualOffsetY;
+        const x2 = goesRight ? toPos.x - 5 : toPos.x + toPos.w + 5;
+        const y2 = toPos.cy + mutualOffsetY;
+        const colSpan = Math.abs(toPos.colIdx - fromPos.colIdx);
+
+        if (
+          colSpan === 1 ||
+          !segmentHitsMiddleCards(fromPos.colIdx, toPos.colIdx, x1, y1, x2, y2)
+        ) {
+          const mx = (x1 + x2) / 2;
+          const mid = cubicMidpoint(x1, y1, mx, y1, mx, y2, x2, y2);
+          geom = {
+            kind: "cubic",
+            x1,
+            y1,
+            c1x: mx,
+            c1y: y1,
+            c2x: mx,
+            c2y: y2,
+            x2,
+            y2,
+            labelX: mid.x,
+            labelY: mid.y,
+          };
+        } else {
+          // Multi-column collision avoidance: route cleanly through top or bottom corridor
+          const lo = Math.min(fromPos.colIdx, toPos.colIdx);
+          const hi = Math.max(fromPos.colIdx, toPos.colIdx);
+          let spanMinY = Math.min(fromPos.y, toPos.y);
+          let spanMaxY = Math.max(fromPos.y + fromPos.h, toPos.y + toPos.h);
+          for (let c = lo + 1; c < hi; c++) {
+            spanMinY = Math.min(spanMinY, yearColumns[c].minY);
+            spanMaxY = Math.max(spanMaxY, yearColumns[c].maxY);
+          }
+
+          const avgY = (y1 + y2) / 2;
+          const distTop = Math.abs(avgY - spanMinY);
+          const distBottom = Math.abs(spanMaxY - avgY);
+          const useTop = distTop <= distBottom;
+
+          let corridorY: number;
+          if (useTop) {
+            corridorY = spanMinY - 42 - topCorridorLane * 24;
+            topCorridorLane += 1;
+            extraMinY = Math.min(extraMinY, corridorY - 28);
+          } else {
+            corridorY = spanMaxY + 42 + bottomCorridorLane * 24;
+            bottomCorridorLane += 1;
+            extraMaxY = Math.max(extraMaxY, corridorY + 28);
+          }
+
+          const dirSign = goesRight ? 1 : -1;
+          const shoulder = 54 * dirSign;
+          const p1x = x1 + shoulder;
+          const p2x = x2 - shoulder;
+
+          geom = {
+            kind: "corridor",
+            x1,
+            y1,
+            shoulder,
+            p1x,
+            p2x,
+            corridorY,
+            x2,
+            y2,
+            labelX: (p1x + p2x) / 2,
+            labelY: corridorY,
+          };
+        }
+      }
+
+      draftEdges.push({
+        key: `edge:${edge.fromId}->${edge.toId}`,
+        fromId: edge.fromId,
+        toId: edge.toId,
+        relationType: edge.relationType,
+        relationLabel: formatEdgeRelationChip(edge.relationType),
+        reason: edge.reason,
+        geom,
+        dashed,
+        isMainSpine: bothAnchors,
+        isQuestion,
+      });
+    }
+
+    // Expand canvas vertically if corridors extended beyond initial padding, then build exact SVG paths
+    const topOverflow = Math.max(0, 64 - extraMinY);
+    const canvasWidth = maxX - minX + CANVAS_PAD_X * 2;
+    const canvasHeight =
+      Math.max(maxY - minY + CANVAS_PAD_Y * 2, extraMaxY + 80) + topOverflow;
+
+    const finalNodes =
+      topOverflow > 0
+        ? positionedNodes.map((pn) => ({
+            ...pn,
+            y: pn.y + topOverflow,
+            cy: pn.cy + topOverflow,
+          }))
+        : positionedNodes;
+    const finalColumns =
+      topOverflow > 0
+        ? yearColumns.map((col) => ({
+            ...col,
+            centerY: col.centerY + topOverflow,
+            minY: col.minY + topOverflow,
+            maxY: col.maxY + topOverflow,
+          }))
+        : yearColumns;
+    const finalEdges: PositionedEdge[] = draftEdges.map((de) => {
+      const dy = topOverflow;
+      const g = de.geom;
+      const pathD =
+        g.kind === "cubic"
+          ? `M ${g.x1} ${g.y1 + dy} C ${g.c1x} ${g.c1y + dy}, ${g.c2x} ${g.c2y + dy}, ${g.x2} ${g.y2 + dy}`
+          : [
+              `M ${g.x1} ${g.y1 + dy}`,
+              `C ${g.x1 + g.shoulder * 0.72} ${g.y1 + dy}, ${g.p1x - g.shoulder * 0.25} ${g.corridorY + dy}, ${g.p1x} ${g.corridorY + dy}`,
+              `L ${g.p2x} ${g.corridorY + dy}`,
+              `C ${g.p2x + g.shoulder * 0.25} ${g.corridorY + dy}, ${g.x2 - g.shoulder * 0.72} ${g.y2 + dy}, ${g.x2} ${g.y2 + dy}`,
+            ].join(" ");
+      return {
+        key: de.key,
+        fromId: de.fromId,
+        toId: de.toId,
+        relationType: de.relationType,
+        relationLabel: de.relationLabel,
+        reason: de.reason,
+        pathD,
+        labelX: g.labelX,
+        labelY: g.labelY + dy,
+        dashed: de.dashed,
+        isMainSpine: de.isMainSpine,
+        isQuestion: de.isQuestion,
+      };
+    });
+
+    const finalPosById = new Map(finalNodes.map((pn) => [pn.node.paper_id, pn]));
+    const currentAnchorPos = currentAnchorId
+      ? finalPosById.get(currentAnchorId) ?? null
+      : null;
+
+    let contentMinY = Infinity;
+    let contentMaxY = -Infinity;
+    for (const pn of finalNodes) {
+      contentMinY = Math.min(contentMinY, pn.y);
+      contentMaxY = Math.max(contentMaxY, pn.y + pn.h);
+    }
 
     return {
-      nodes: positionedNodes,
-      edges: positionedEdges,
-      yearColumns,
-      posById,
+      nodes: finalNodes,
+      edges: finalEdges,
+      yearColumns: finalColumns,
+      posById: finalPosById,
       canvasWidth,
       canvasHeight,
       contentBounds: {
         minX: CANVAS_PAD_X,
         maxX: canvasWidth - CANVAS_PAD_X,
-        minY: CANVAS_PAD_Y,
-        maxY: canvasHeight - CANVAS_PAD_Y,
+        minY: Math.min(contentMinY, extraMinY + topOverflow),
+        maxY: Math.max(contentMaxY, extraMaxY + topOverflow),
       },
       anchorCenterX: currentAnchorPos?.cx ?? canvasWidth / 2,
       anchorCenterY: currentAnchorPos?.cy ?? canvasHeight / 2,
     };
   }, [tree, visibleNodes, currentAnchorId]);
 
+  const focusNodeById = useCallback(
+    (paperId: string, opts?: { targetScale?: number; select?: boolean }) => {
+      if (!layout || !viewportRef.current) return;
+      const targetPos = layout.posById.get(paperId);
+      if (!targetPos) return;
+      const rect = viewportRef.current.getBoundingClientRect();
+      const nextScale = clampScale(opts?.targetScale ?? Math.max(scaleRef.current, 0.85));
+      triggerSmoothViewport();
+      setScale(nextScale);
+      setOffset({
+        x: Math.round(rect.width / 2 - targetPos.cx * nextScale),
+        y: Math.round(rect.height * 0.44 - targetPos.cy * nextScale),
+      });
+      if (opts?.select) {
+        setSelectedId(paperId);
+      }
+    },
+    [layout, triggerSmoothViewport],
+  );
+
   const focusAnchor = useCallback(
     (targetScale?: number) => {
       if (!layout || !viewportRef.current) return;
       const rect = viewportRef.current.getBoundingClientRect();
-      const nextScale = clampScale(targetScale ?? 0.92);
+      const nextScale = clampScale(targetScale ?? 0.9);
+      triggerSmoothViewport();
       setScale(nextScale);
       setOffset({
         x: Math.round(rect.width / 2 - layout.anchorCenterX * nextScale),
-        y: Math.round(rect.height * 0.46 - layout.anchorCenterY * nextScale),
+        y: Math.round(rect.height * 0.45 - layout.anchorCenterY * nextScale),
       });
     },
-    [layout],
+    [layout, triggerSmoothViewport],
   );
 
   const fitEntireTree = useCallback(() => {
     if (!layout || !viewportRef.current) return;
     const rect = viewportRef.current.getBoundingClientRect();
     const contentW = Math.max(
-      320,
+      360,
       layout.contentBounds.maxX - layout.contentBounds.minX + 120,
     );
     const contentH = Math.max(
-      240,
+      260,
       layout.contentBounds.maxY - layout.contentBounds.minY + 120,
     );
     const availW = Math.max(320, rect.width - 72);
-    const availH = Math.max(240, rect.height - 96);
-    const fitScale = clampScale(Math.min(0.96, availW / contentW, availH / contentH));
+    const availH = Math.max(240, rect.height - 110);
+    const fitScale = clampScale(
+      Math.min(0.95, availW / contentW, availH / contentH),
+    );
     const centerX = (layout.contentBounds.minX + layout.contentBounds.maxX) / 2;
     const centerY = (layout.contentBounds.minY + layout.contentBounds.maxY) / 2;
+    triggerSmoothViewport();
     setScale(fitScale);
     setOffset({
       x: Math.round(rect.width / 2 - centerX * fitScale),
-      y: Math.round(rect.height * 0.48 - centerY * fitScale),
+      y: Math.round(rect.height * 0.47 - centerY * fitScale),
     });
-  }, [layout]);
+  }, [layout, triggerSmoothViewport]);
 
   const focusColumn = useCallback(
-    (colCenterX: number) => {
+    (col: YearColumnMeta) => {
       if (!viewportRef.current) return;
       const rect = viewportRef.current.getBoundingClientRect();
-      setOffset((prev) => ({
-        x: Math.round(rect.width / 2 - colCenterX * scale),
-        y: prev.y,
-      }));
+      const curScale = scaleRef.current;
+      triggerSmoothViewport();
+      setOffset({
+        x: Math.round(rect.width / 2 - col.centerX * curScale),
+        y: Math.round(rect.height * 0.45 - col.centerY * curScale),
+      });
     },
-    [scale],
+    [triggerSmoothViewport],
   );
 
-  // Auto-fit once per topic load
+  // Auto-fit once per topic load + compensate viewport offset when tree reflows (e.g. new earlier column added)
   const initializedTopicRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!layout || !topicId) return;
-    if (initializedTopicRef.current === topicId) return;
-    initializedTopicRef.current = topicId;
-    if (layout.nodes.length <= 12) {
-      fitEntireTree();
-    } else {
-      focusAnchor(0.9);
-    }
-  }, [layout, topicId, fitEntireTree, focusAnchor]);
+  const prevRefAnchorRef = useRef<{
+    topicId: string;
+    paperId: string;
+    cx: number;
+    cy: number;
+  } | null>(null);
 
-  const handleZoomBy = (delta: number, focalClient?: { x: number; y: number }) => {
-    const viewport = viewportRef.current;
-    if (!viewport) {
-      setScale((prev) => clampScale(prev + delta));
+  useLayoutEffect(() => {
+    if (!layout || !topicId) return;
+
+    const refPaperId =
+      (selectedId && layout.posById.has(selectedId) ? selectedId : null) ??
+      (currentAnchorId && layout.posById.has(currentAnchorId)
+        ? currentAnchorId
+        : null) ??
+      layout.nodes[0]?.node.paper_id ??
+      null;
+    const refPos = refPaperId ? layout.posById.get(refPaperId) ?? null : null;
+
+    if (initializedTopicRef.current !== topicId) {
+      initializedTopicRef.current = topicId;
+      if (layout.nodes.length <= 10) {
+        fitEntireTree();
+      } else {
+        focusAnchor(0.88);
+      }
+      if (refPaperId && refPos) {
+        prevRefAnchorRef.current = {
+          topicId,
+          paperId: refPaperId,
+          cx: refPos.cx,
+          cy: refPos.cy,
+        };
+      }
       return;
     }
-    const rect = viewport.getBoundingClientRect();
-    const cx = focalClient ? focalClient.x - rect.left : rect.width / 2;
-    const cy = focalClient ? focalClient.y - rect.top : rect.height / 2;
 
-    setScale((prevScale) => {
-      const nextScale = clampScale(prevScale + delta);
-      if (nextScale === prevScale) return prevScale;
+    const prev = prevRefAnchorRef.current;
+    if (prev && prev.topicId === topicId) {
+      const trackedPos = layout.posById.get(prev.paperId);
+      if (trackedPos) {
+        const dx = trackedPos.cx - prev.cx;
+        const dy = trackedPos.cy - prev.cy;
+        if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+          const curScale = scaleRef.current;
+          setOffset((curOffset) => ({
+            x: Math.round(curOffset.x - dx * curScale),
+            y: Math.round(curOffset.y - dy * curScale),
+          }));
+        }
+      }
+    }
+
+    if (refPaperId && refPos) {
+      prevRefAnchorRef.current = {
+        topicId,
+        paperId: refPaperId,
+        cx: refPos.cx,
+        cy: refPos.cy,
+      };
+    }
+  }, [layout, topicId, selectedId, currentAnchorId, fitEntireTree, focusAnchor]);
+
+  const zoomAtClientPoint = useCallback(
+    (nextScaleRaw: number, focalClient?: { x: number; y: number }) => {
+      const viewport = viewportRef.current;
+      const prevScale = scaleRef.current;
+      const nextScale = clampScale(nextScaleRaw);
+      if (Math.abs(nextScale - prevScale) < 0.0005) return;
+
+      if (!viewport) {
+        scaleRef.current = nextScale;
+        setScale(nextScale);
+        return;
+      }
+
+      const rect = viewport.getBoundingClientRect();
+      const cx = focalClient ? focalClient.x - rect.left : rect.width / 2;
+      const cy = focalClient ? focalClient.y - rect.top : rect.height / 2;
       const ratio = nextScale / prevScale;
-      setOffset((prevOffset) => ({
+      const prevOffset = offsetRef.current;
+      const nextOffset = {
         x: Math.round(cx - (cx - prevOffset.x) * ratio),
         y: Math.round(cy - (cy - prevOffset.y) * ratio),
-      }));
-      return nextScale;
-    });
+      };
+
+      scaleRef.current = nextScale;
+      offsetRef.current = nextOffset;
+      setScale(nextScale);
+      setOffset(nextOffset);
+    },
+    [],
+  );
+
+  const handleZoomStep = (delta: number) => {
+    triggerSmoothViewport();
+    zoomAtClientPoint(scaleRef.current + delta);
   };
 
-  const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      const delta = e.deltaY < 0 ? 0.08 : -0.08;
-      handleZoomBy(delta, { x: e.clientX, y: e.clientY });
-      return;
-    }
-    setOffset((prev) => ({
-      x: prev.x - e.deltaX,
-      y: prev.y - e.deltaY,
-    }));
-  };
+  // Native non-passive wheel listener: reliable cursor-centered zoom (both plain wheel & Ctrl/Cmd+wheel)
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
 
+    const handleNativeWheel = (event: WheelEvent) => {
+      const targetEl = event.target as HTMLElement | null;
+      if (targetEl?.closest("[data-floating-panel='true']")) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+
+      // Normalize deltaY across pixel / line / page modes
+      let deltaY = event.deltaY;
+      if (event.deltaMode === 1) deltaY *= 28;
+      else if (event.deltaMode === 2) deltaY *= 320;
+
+      if (Math.abs(deltaY) < 0.01) return;
+
+      // Smooth exponential zoom around cursor; slightly sharper for pinch (ctrlKey)
+      const clampedDelta = Math.max(-180, Math.min(180, deltaY));
+      const sensitivity = event.ctrlKey || event.metaKey ? 0.0065 : 0.0018;
+      const factor = Math.exp(-clampedDelta * sensitivity);
+
+      setSmoothTransition(false);
+      zoomAtClientPoint(scaleRef.current * factor, {
+        x: event.clientX,
+        y: event.clientY,
+      });
+    };
+
+    el.addEventListener("wheel", handleNativeWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", handleNativeWheel);
+    };
+  }, [zoomAtClientPoint, layout !== null]);
+
+  // Pointer drag pan with movement threshold (>5px); never clears selection on drag release
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
     const target = e.target as HTMLElement;
-    if (target.closest("button") || target.closest("[data-tree-card='true']")) {
+    if (target.closest("button") || target.closest("[data-floating-panel='true']")) {
       return;
     }
-    e.currentTarget.setPointerCapture(e.pointerId);
+    setSmoothTransition(false);
     dragOriginRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
-      originX: offset.x,
-      originY: offset.y,
+      originX: offsetRef.current.x,
+      originY: offsetRef.current.y,
+      hasDragged: false,
+      captured: false,
     };
-    setIsDragging(true);
   };
 
   const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragOriginRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
-    setOffset({
-      x: drag.originX + (e.clientX - drag.startX),
-      y: drag.originY + (e.clientY - drag.startY),
-    });
+
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (!drag.hasDragged) {
+      if (Math.hypot(dx, dy) <= DRAG_THRESHOLD_PX) return;
+      drag.hasDragged = true;
+      setIsDragging(true);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.captured = true;
+      } catch {
+        // ignore
+      }
+    }
+
+    const nextOffset = {
+      x: Math.round(drag.originX + dx),
+      y: Math.round(drag.originY + dy),
+    };
+    offsetRef.current = nextOffset;
+    setOffset(nextOffset);
   };
 
-  const handlePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const finishPointerDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
     const drag = dragOriginRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
+    const didDrag = drag.hasDragged;
+    const wasCaptured = drag.captured;
     dragOriginRef.current = null;
-    setIsDragging(false);
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // ignore
+    if (didDrag) {
+      setIsDragging(false);
+      suppressClickRef.current = true;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+    }
+    if (wasCaptured) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
     }
   };
+
+  // Focus priority: locked selectedId always takes precedence over hoveredId
+  const activeFocusId = selectedId ?? hoveredId;
+
+  const focusRelations = useMemo(() => {
+    const upstreamEdges: PositionedEdge[] = [];
+    const downstreamEdges: PositionedEdge[] = [];
+    const upstreamNodeIds = new Set<string>();
+    const downstreamNodeIds = new Set<string>();
+
+    if (!activeFocusId || !layout) {
+      return {
+        upstreamEdges,
+        downstreamEdges,
+        upstreamNodeIds,
+        downstreamNodeIds,
+        connectedNodeIds: new Set<string>(),
+      };
+    }
+
+    for (const edge of layout.edges) {
+      if (edge.toId === activeFocusId) {
+        upstreamEdges.push(edge);
+        upstreamNodeIds.add(edge.fromId);
+      }
+      if (edge.fromId === activeFocusId) {
+        downstreamEdges.push(edge);
+        downstreamNodeIds.add(edge.toId);
+      }
+    }
+
+    const connectedNodeIds = new Set<string>([
+      activeFocusId,
+      ...upstreamNodeIds,
+      ...downstreamNodeIds,
+    ]);
+
+    return {
+      upstreamEdges,
+      downstreamEdges,
+      upstreamNodeIds,
+      downstreamNodeIds,
+      connectedNodeIds,
+    };
+  }, [activeFocusId, layout]);
 
   if (loading && !tree) {
     return (
@@ -885,26 +1518,31 @@ export function LiteratureTreeView({
     );
   }
 
-  const inspectedId = hoveredId ?? selectedId;
-  const inspectedPos = inspectedId ? layout.posById.get(inspectedId) ?? null : null;
+  const inspectedPos = activeFocusId
+    ? layout.posById.get(activeFocusId) ?? null
+    : null;
   const inspectedNode = inspectedPos?.node ?? null;
-  const inspectedQuestion =
-    inspectedNode?.question_id ? questionMap.get(inspectedNode.question_id) ?? null : null;
-
-  // Summarize connected edge relation label for the inspected node
-  const inspectedEdgeNote = (() => {
-    if (!inspectedId || !layout) return null;
-    const connected = layout.edges.find(
-      (e) => e.toId === inspectedId || e.fromId === inspectedId,
-    );
-    if (!connected) return null;
-    const rel = formatRelationType(connected.relationType);
-    return connected.reason?.trim() ? `${rel} · ${connected.reason.trim()}` : rel;
-  })();
+  const inspectedQuestion = inspectedNode?.question_id
+    ? questionMap.get(inspectedNode.question_id) ?? null
+    : null;
+  const hasFocus = activeFocusId !== null && inspectedNode !== null;
 
   const totalNodes = tree.stats.total_nodes;
   const historyAnchorCount = tree.stats.history_anchor_count;
   const pendingCount = tree.stats.candidate_count;
+
+  const focusedEdgesForLabels = hasFocus
+    ? [
+        ...focusRelations.upstreamEdges.map((edge) => ({
+          edge,
+          kind: "upstream" as const,
+        })),
+        ...focusRelations.downstreamEdges.map((edge) => ({
+          edge,
+          kind: "downstream" as const,
+        })),
+      ]
+    : [];
 
   return (
     <div className="relative h-screen w-screen overflow-hidden flex flex-col bg-[#F7F5F0] text-[#1B1A18]">
@@ -993,7 +1631,10 @@ export function LiteratureTreeView({
               </button>
 
               {hiddenDrawerOpen && (
-                <div className="absolute right-0 top-full mt-2 w-80 max-h-80 overflow-y-auto bg-[#FAF9F6] border border-[#E2DDD4] rounded-lg shadow-[0_12px_32px_rgba(27,26,24,0.1)] p-3 z-40">
+                <div
+                  data-floating-panel="true"
+                  className="absolute right-0 top-full mt-2 w-80 max-h-80 overflow-y-auto bg-[#FAF9F6] border border-[#E2DDD4] rounded-lg shadow-[0_12px_32px_rgba(27,26,24,0.1)] p-3 z-40"
+                >
                   <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#ECE8E0]">
                     <span className="text-[12px] font-medium text-[#1B1A18]">
                       已隐藏的候选文献（{tree.hidden_count}）
@@ -1050,7 +1691,7 @@ export function LiteratureTreeView({
           <div className="inline-flex items-center border border-[#E2DDD4] rounded-md bg-[#FAF9F6] text-[12px] text-[#5C5852]">
             <button
               type="button"
-              onClick={() => handleZoomBy(-0.12)}
+              onClick={() => handleZoomStep(-0.14)}
               className="px-2 py-1 hover:text-[#1B1A18] hover:bg-[#F0EDE6] transition-colors rounded-l-md"
               title="缩小"
               aria-label="缩小"
@@ -1062,7 +1703,7 @@ export function LiteratureTreeView({
             </span>
             <button
               type="button"
-              onClick={() => handleZoomBy(0.12)}
+              onClick={() => handleZoomStep(0.14)}
               className="px-2 py-1 hover:text-[#1B1A18] hover:bg-[#F0EDE6] transition-colors"
               title="放大"
               aria-label="放大"
@@ -1079,7 +1720,7 @@ export function LiteratureTreeView({
             </button>
             <button
               type="button"
-              onClick={() => focusAnchor(0.92)}
+              onClick={() => focusAnchor(0.9)}
               className="px-2.5 py-1 border-l border-[#ECE9E2] hover:text-[#1B1A18] hover:bg-[#F0EDE6] transition-colors rounded-r-md"
               title="定位至当前锚点论文"
             >
@@ -1091,7 +1732,6 @@ export function LiteratureTreeView({
 
       {/* Quiet synced year ruler bar */}
       <div className="relative h-8 shrink-0 bg-[#FAF9F6]/95 border-b border-[#ECE8E0] overflow-hidden select-none z-20">
-        {/* Synced column ticks */}
         <div className="absolute inset-0">
           {layout.yearColumns.map((col) => {
             const screenX = col.centerX * scale + offset.x;
@@ -1099,9 +1739,13 @@ export function LiteratureTreeView({
               <button
                 key={col.key}
                 type="button"
-                onClick={() => focusColumn(col.centerX)}
+                onClick={() => focusColumn(col)}
                 style={{ left: `${screenX}px` }}
-                className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 px-2 py-0.5 text-[11.5px] tabular-nums text-[#7A756D] hover:text-[#1B1A18] transition-colors whitespace-nowrap"
+                className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 px-2 py-0.5 text-[11.5px] tabular-nums text-[#7A756D] hover:text-[#1B1A18] whitespace-nowrap ${
+                  smoothTransition
+                    ? "transition-[left,color] duration-200 ease-out"
+                    : "transition-colors"
+                }`}
                 title={`定位至 ${col.label} 年份列（${col.nodeCount} 篇）`}
               >
                 {col.label}
@@ -1110,7 +1754,6 @@ export function LiteratureTreeView({
           })}
         </div>
 
-        {/* Left / right quiet axis anchors */}
         <div className="pointer-events-none absolute left-0 top-0 bottom-0 px-4 flex items-center bg-gradient-to-r from-[#FAF9F6] via-[#FAF9F6]/90 to-transparent text-[11px] tracking-wide text-[#9B968D]">
           ← 历史根基
         </div>
@@ -1122,16 +1765,16 @@ export function LiteratureTreeView({
       {/* Interactive pan & zoom DAG canvas */}
       <div
         ref={viewportRef}
-        onWheel={handleWheel}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
+        onPointerUp={finishPointerDrag}
+        onPointerCancel={finishPointerDrag}
         onClick={() => {
+          if (suppressClickRef.current) return;
           setSelectedId(null);
           setHiddenDrawerOpen(false);
         }}
-        className={`relative flex-1 min-h-0 overflow-hidden select-none ${
+        className={`relative flex-1 min-h-0 overflow-hidden select-none touch-none ${
           isDragging ? "cursor-grabbing" : "cursor-grab"
         }`}
         style={{
@@ -1147,7 +1790,9 @@ export function LiteratureTreeView({
             transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`,
             transformOrigin: "0 0",
           }}
-          className="relative will-change-transform"
+          className={`relative will-change-transform ${
+            smoothTransition ? "transition-transform duration-200 ease-out" : ""
+          }`}
         >
           {/* Subtle vertical year column guide hairlines */}
           {layout.yearColumns.map((col) => (
@@ -1159,29 +1804,91 @@ export function LiteratureTreeView({
             />
           ))}
 
-          {/* Pure SVG Bezier edges */}
+          {/* Pure SVG directed Bezier edges with refined markers */}
           <svg
             width={layout.canvasWidth}
             height={layout.canvasHeight}
             className="absolute inset-0 pointer-events-none overflow-visible"
           >
-            {layout.edges.map((edge) => {
-              const highlighted =
-                inspectedId !== null &&
-                (edge.fromId === inspectedId || edge.toId === inspectedId);
+            <defs>
+              <marker
+                id="tree-arrow-default"
+                viewBox="0 0 8 8"
+                refX="6.5"
+                refY="4"
+                markerWidth="6.5"
+                markerHeight="6.5"
+                markerUnits="userSpaceOnUse"
+                orient="auto"
+              >
+                <path d="M 0.5 1.2 L 7.2 4 L 0.5 6.8 z" fill={DEFAULT_EDGE_COLOR} />
+              </marker>
+              <marker
+                id="tree-arrow-spine"
+                viewBox="0 0 8 8"
+                refX="6.5"
+                refY="4"
+                markerWidth="7"
+                markerHeight="7"
+                markerUnits="userSpaceOnUse"
+                orient="auto"
+              >
+                <path d="M 0.5 1.2 L 7.2 4 L 0.5 6.8 z" fill={SPINE_COLOR} />
+              </marker>
+              <marker
+                id="tree-arrow-upstream"
+                viewBox="0 0 8 8"
+                refX="6.5"
+                refY="4"
+                markerWidth="7.5"
+                markerHeight="7.5"
+                markerUnits="userSpaceOnUse"
+                orient="auto"
+              >
+                <path d="M 0.5 1.1 L 7.4 4 L 0.5 6.9 z" fill={UPSTREAM_COLOR} />
+              </marker>
+              <marker
+                id="tree-arrow-downstream"
+                viewBox="0 0 8 8"
+                refX="6.5"
+                refY="4"
+                markerWidth="7.5"
+                markerHeight="7.5"
+                markerUnits="userSpaceOnUse"
+                orient="auto"
+              >
+                <path d="M 0.5 1.1 L 7.4 4 L 0.5 6.9 z" fill={DOWNSTREAM_COLOR} />
+              </marker>
+            </defs>
 
-              const stroke = highlighted
-                ? "#5C5852"
+            {layout.edges.map((edge) => {
+              const isUpstream = hasFocus && edge.toId === activeFocusId;
+              const isDownstream = hasFocus && edge.fromId === activeFocusId;
+              const isFocusedEdge = isUpstream || isDownstream;
+
+              const stroke = isUpstream
+                ? UPSTREAM_COLOR
+                : isDownstream
+                  ? DOWNSTREAM_COLOR
+                  : edge.isMainSpine
+                    ? SPINE_COLOR
+                    : DEFAULT_EDGE_COLOR;
+
+              const strokeWidth = isFocusedEdge
+                ? 2.1
                 : edge.isMainSpine
-                  ? "#A9A297"
-                  : edge.isQuestion
-                    ? "#CFCAC0"
-                    : "#D5D0C6";
-              const strokeWidth = highlighted
-                ? 1.9
-                : edge.isMainSpine
-                  ? 1.65
-                  : 1.2;
+                  ? 1.7
+                  : 1.35;
+
+              const markerEnd = isUpstream
+                ? "url(#tree-arrow-upstream)"
+                : isDownstream
+                  ? "url(#tree-arrow-downstream)"
+                  : edge.isMainSpine
+                    ? "url(#tree-arrow-spine)"
+                    : "url(#tree-arrow-default)";
+
+              const edgeOpacity = hasFocus ? (isFocusedEdge ? 1 : 0.18) : 0.92;
 
               return (
                 <path
@@ -1190,14 +1897,16 @@ export function LiteratureTreeView({
                   fill="none"
                   stroke={stroke}
                   strokeWidth={strokeWidth}
+                  strokeOpacity={edgeOpacity}
                   strokeDasharray={
                     edge.isQuestion
-                      ? "3 4"
+                      ? "3.5 4"
                       : edge.dashed
-                        ? "5 4"
+                        ? "5.5 4"
                         : undefined
                   }
-                  className="transition-colors duration-150"
+                  markerEnd={markerEnd}
+                  className="transition-[stroke,stroke-opacity,stroke-width] duration-200"
                 />
               );
             })}
@@ -1213,6 +1922,7 @@ export function LiteratureTreeView({
             const isQuestionLeaf = role === "question_leaf";
             const isReadingNow = node.paper_id === activePaperId;
             const isSelected = selectedId === node.paper_id;
+            const isHovered = hoveredId === node.paper_id;
             const isBusy = busyPaperId === node.paper_id;
             const isNewlyGrown = highlightedSet.has(node.paper_id);
             const read = isReadStatus(node.reading_status);
@@ -1222,26 +1932,49 @@ export function LiteratureTreeView({
               ? questionMap.get(node.question_id) ?? null
               : null;
 
+            const isFocusedCenter = hasFocus && node.paper_id === activeFocusId;
+            const isUpstreamNeighbor =
+              hasFocus && focusRelations.upstreamNodeIds.has(node.paper_id);
+            const isDownstreamNeighbor =
+              hasFocus && focusRelations.downstreamNodeIds.has(node.paper_id);
+            const isDimmed =
+              hasFocus && !focusRelations.connectedNodeIds.has(node.paper_id);
+
             const showActions = isSelected || isBusy;
 
-            // Role-driven visual morphology (let shape & stroke speak, zero colorful tag walls)
+            // Role-driven paper surface morphology
             let cardSurfaceClass = "";
             if (isCurrentAnchor) {
               cardSurfaceClass =
                 "bg-[#F3EFE6] border-2 border-[#1B1A18] shadow-[0_8px_24px_rgba(27,26,24,0.09)]";
             } else if (isHistoryAnchor) {
               cardSurfaceClass = isSelected
-                ? "bg-[#FFFDF9] border border-[#4C4943] shadow-[0_6px_18px_rgba(27,26,24,0.08)]"
+                ? "bg-[#FFFDF9] border-[1.5px] border-[#1B1A18] shadow-[0_8px_20px_rgba(27,26,24,0.09)]"
                 : "bg-[#FFFDF9] border border-[#8C877E] hover:border-[#4C4943] shadow-[0_2px_10px_rgba(27,26,24,0.04)]";
             } else if (isQuestionLeaf) {
               cardSurfaceClass = isSelected
-                ? "bg-[#FFFDF9] border border-dashed border-[#7A756D] shadow-[0_4px_14px_rgba(27,26,24,0.06)]"
-                : "bg-[#FAF9F6]/85 border border-dashed border-[#D6D1C7] hover:bg-[#FFFDF9] hover:border-[#9B968D]";
+                ? "bg-[#FFFDF9] border-[1.5px] border-dashed border-[#4C4943] shadow-[0_6px_16px_rgba(27,26,24,0.08)]"
+                : "bg-[#FAF9F6]/90 border border-dashed border-[#C7C2B8] hover:bg-[#FFFDF9] hover:border-[#8C877E]";
             } else {
-              // candidate
               cardSurfaceClass = isSelected
-                ? "bg-white border border-dashed border-[#5C5852] shadow-[0_6px_16px_rgba(27,26,24,0.06)]"
-                : "bg-[#FAF9F6]/95 border border-dashed border-[#C7C2B8] hover:bg-white hover:border-[#8C877E]";
+                ? "bg-white border-[1.5px] border-dashed border-[#1B1A18] shadow-[0_6px_18px_rgba(27,26,24,0.08)]"
+                : "bg-[#FAF9F6]/95 border border-dashed border-[#BFB9AE] hover:bg-white hover:border-[#7A756D]";
+            }
+
+            // Quiet directional ring when highlighted as upstream/downstream neighbor
+            let relationRingClass = "";
+            if (isNewlyGrown) {
+              relationRingClass =
+                "ring-2 ring-[#8C7B60]/50 ring-offset-2 ring-offset-[#F7F5F0]";
+            } else if (isFocusedCenter && !isCurrentAnchor) {
+              relationRingClass =
+                "ring-2 ring-[#1B1A18]/20 ring-offset-2 ring-offset-[#F7F5F0]";
+            } else if (isUpstreamNeighbor) {
+              relationRingClass =
+                "ring-1 ring-[#8C5A3C]/55 ring-offset-1 ring-offset-[#F7F5F0]";
+            } else if (isDownstreamNeighbor) {
+              relationRingClass =
+                "ring-1 ring-[#3C5E73]/55 ring-offset-1 ring-offset-[#F7F5F0]";
             }
 
             return (
@@ -1253,6 +1986,7 @@ export function LiteratureTreeView({
                   top: pn.y,
                   width: pn.w,
                   height: pn.h,
+                  opacity: isDimmed ? (isHovered ? 0.65 : 0.22) : 1,
                 }}
                 onMouseEnter={() => setHoveredId(node.paper_id)}
                 onMouseLeave={() =>
@@ -1260,57 +1994,53 @@ export function LiteratureTreeView({
                 }
                 onClick={(e) => {
                   e.stopPropagation();
+                  if (suppressClickRef.current) return;
                   setSelectedId((prev) =>
                     prev === node.paper_id ? null : node.paper_id,
                   );
                 }}
-                className={`group absolute rounded-lg px-3.5 py-2.5 flex flex-col justify-between transition-all cursor-pointer ${cardSurfaceClass} ${
-                  isNewlyGrown ? "ring-2 ring-[#8C7B60]/45 ring-offset-2 ring-offset-[#F7F5F0]" : ""
-                }`}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  onOpenPaper(node.paper);
+                }}
+                className={`group absolute rounded-lg px-3.5 py-2.5 flex flex-col justify-between transition-[opacity,border-color,box-shadow,background-color] duration-200 cursor-pointer ${cardSurfaceClass} ${relationRingClass}`}
               >
-                {/* Quiet left endpoint pill: root_reached */}
+                {/* Quiet tucked endpoint badges along top edge so channels remain unobstructed */}
                 {node.root_reached && (
                   <span
                     title="已达根基：暂无更早相关文献"
-                    className="pointer-events-auto absolute -left-2 top-1/2 -translate-x-full -translate-y-1/2 px-1.5 py-0.5 rounded-full bg-[#F4F1EA] border border-[#E0DBD1] text-[10px] leading-none text-[#8C877E] whitespace-nowrap"
+                    className="pointer-events-auto absolute -top-2.5 left-3 px-1.5 py-[2px] rounded-full bg-[#F4F1EA] border border-[#DDD7CC] text-[9.5px] leading-none text-[#7A756D] whitespace-nowrap"
                   >
-                    根基
+                    ← 根基
                   </span>
                 )}
-
-                {/* Quiet right endpoint pill: frontier_reached */}
                 {node.frontier_reached && (
                   <span
                     title="已达前沿：暂无更新相关文献"
-                    className="pointer-events-auto absolute -right-2 top-1/2 translate-x-full -translate-y-1/2 px-1.5 py-0.5 rounded-full bg-[#F4F1EA] border border-[#E0DBD1] text-[10px] leading-none text-[#8C877E] whitespace-nowrap"
+                    className="pointer-events-auto absolute -top-2.5 right-3 px-1.5 py-[2px] rounded-full bg-[#F4F1EA] border border-[#DDD7CC] text-[9.5px] leading-none text-[#7A756D] whitespace-nowrap"
                   >
-                    前沿
+                    前沿 →
                   </span>
                 )}
 
-                {/* Title row + quiet FavoriteButton */}
+                {/* Title row + quiet FavoriteButton (single-click selects card; double-click or 精读 opens reader) */}
                 <div className="flex items-start justify-between gap-2 min-w-0">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onOpenPaper(node.paper);
-                    }}
-                    title={node.paper.title}
+                  <div
+                    title={`${node.paper.title}（单击锁定关系，双击进入精读）`}
                     className={`text-left leading-[1.35] line-clamp-2 transition-colors ${
                       isCurrentAnchor
                         ? "font-paper-serif text-[13.5px] font-medium text-[#1B1A18]"
                         : isHistoryAnchor
                           ? "font-paper-serif text-[13px] font-medium text-[#1B1A18]"
                           : isQuestionLeaf
-                            ? "font-paper-serif text-[12px] text-[#3A3733] hover:text-[#1B1A18]"
+                            ? "font-paper-serif text-[12px] text-[#3A3733]"
                             : read
-                              ? "font-paper-serif text-[12.5px] text-[#7A756D] hover:text-[#1B1A18]"
-                              : "font-paper-serif text-[12.5px] font-medium text-[#2A2825] hover:text-[#1B1A18]"
+                              ? "font-paper-serif text-[12.5px] text-[#7A756D]"
+                              : "font-paper-serif text-[12.5px] font-medium text-[#2A2825]"
                     }`}
                   >
                     {node.paper.title}
-                  </button>
+                  </div>
 
                   <div className="shrink-0 pt-0.5">
                     <FavoriteButton
@@ -1332,9 +2062,8 @@ export function LiteratureTreeView({
                   </p>
                 )}
 
-                {/* Bottom row: quiet meta by default, progressive action bar on hover/select */}
+                {/* Bottom row: quiet meta by default, progressive action bar on hover / select */}
                 <div className="relative h-5 flex items-center justify-between gap-2 overflow-hidden">
-                  {/* Default meta */}
                   <div
                     className={`flex items-center justify-between w-full gap-2 text-[11px] text-[#8C877E] transition-opacity duration-150 ${
                       showActions
@@ -1346,19 +2075,22 @@ export function LiteratureTreeView({
                       {formatYearVenue(node.paper)}
                     </span>
                     <span className="shrink-0 text-[10.5px] text-[#9B968D]">
-                      {isReadingNow
-                        ? "正在看"
-                        : statusText
-                          ? statusText
-                          : isCurrentAnchor
-                            ? "当前锚点"
-                            : isHistoryAnchor
-                              ? "历史锚点"
-                              : null}
+                      {isUpstreamNeighbor
+                        ? "承接自"
+                        : isDownstreamNeighbor
+                          ? "演进至"
+                          : isReadingNow
+                            ? "正在看"
+                            : statusText
+                              ? statusText
+                              : isCurrentAnchor
+                                ? "当前锚点"
+                                : isHistoryAnchor
+                                  ? "历史锚点"
+                                  : null}
                     </span>
                   </div>
 
-                  {/* Quiet progressive action row revealed on hover / select */}
                   <div
                     className={`absolute inset-0 flex items-center justify-between gap-1 text-[11px] transition-opacity duration-150 ${
                       showActions
@@ -1452,23 +2184,59 @@ export function LiteratureTreeView({
               </div>
             );
           })}
+
+          {/* Floating quiet Chinese relation chips on focused edge midpoints */}
+          {focusedEdgesForLabels.map(({ edge, kind }) => (
+            <div
+              key={`chip-${edge.key}-${kind}`}
+              style={{ left: edge.labelX, top: edge.labelY }}
+              className={`pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 px-2 py-[2px] rounded-full text-[10.5px] leading-tight whitespace-nowrap bg-[#FAF9F6]/96 border shadow-[0_2px_8px_rgba(27,26,24,0.06)] ${
+                kind === "upstream"
+                  ? "text-[#8C5A3C] border-[#D9C6B8]"
+                  : "text-[#3C5E73] border-[#BDD0DC]"
+              }`}
+            >
+              {edge.relationLabel}
+            </div>
+          ))}
         </div>
 
-        {/* Quiet bottom floating detail bar / minimal legend */}
+        {/* Bottom-left detail inspector (with clickable 承接自 / 演进至 dual lists) or minimal legend */}
         <div className="pointer-events-none absolute left-4 bottom-4 right-4 flex items-end justify-between gap-4 z-10">
           {inspectedNode ? (
-            <div className="pointer-events-auto max-w-[500px] bg-[#FAF9F6]/96 backdrop-blur-sm border border-[#E2DDD4] rounded-lg px-4 py-3 shadow-[0_8px_24px_rgba(27,26,24,0.07)]">
+            <div
+              data-floating-panel="true"
+              onClick={(e) => e.stopPropagation()}
+              className="pointer-events-auto w-full max-w-[540px] max-h-[46vh] overflow-y-auto bg-[#FAF9F6]/97 backdrop-blur-sm border border-[#E0DBD1] rounded-lg px-4 py-3 shadow-[0_10px_28px_rgba(27,26,24,0.09)]"
+            >
               <div className="flex items-center justify-between gap-3 text-[11.5px] text-[#8C877E]">
-                <span>
-                  {formatTreeNodeRole(inspectedNode.node_role)}
-                  {inspectedNode.reading_status
-                    ? ` · ${formatReadingStatus(inspectedNode.reading_status)}`
-                    : ""}
-                  {inspectedNode.has_digest ? " · 已生成精读" : ""}
-                </span>
-                <span className="tabular-nums shrink-0">
-                  {formatYearVenue(inspectedNode.paper)}
-                </span>
+                <div className="flex items-center gap-2 min-w-0 truncate">
+                  <span>
+                    {formatTreeNodeRole(inspectedNode.node_role)}
+                    {inspectedNode.reading_status
+                      ? ` · ${formatReadingStatus(inspectedNode.reading_status)}`
+                      : ""}
+                    {inspectedNode.has_digest ? " · 已生成精读" : ""}
+                  </span>
+                  {selectedId === inspectedNode.paper_id && (
+                    <span className="text-[10.5px] text-[#6E6A63] bg-[#EFECE5] px-1.5 py-[1px] rounded">
+                      已锁定 · Esc 取消
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <span className="tabular-nums">
+                    {formatYearVenue(inspectedNode.paper)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onOpenPaper(inspectedNode.paper)}
+                    className="text-[11.5px] text-[#1B1A18] font-medium hover:underline underline-offset-4 decoration-[#B8B2A7]"
+                  >
+                    精读 →
+                  </button>
+                </div>
               </div>
 
               <p className="mt-1 font-paper-serif text-[13.5px] font-medium text-[#1B1A18] leading-snug">
@@ -1487,18 +2255,102 @@ export function LiteratureTreeView({
                 </p>
               )}
 
-              <p className="mt-1.5 text-[12px] leading-[1.58] text-[#5C5852]">
+              <p className="mt-1.5 text-[12px] leading-[1.55] text-[#5C5852]">
                 {getNodeQuietReason(inspectedNode)}
               </p>
 
-              {inspectedEdgeNote && (
-                <p className="mt-1 text-[11px] text-[#9B968D] truncate">
-                  脉络关联：{inspectedEdgeNote}
-                </p>
+              {/* Upstream (承接自) & Downstream (演进至) dual relation lists */}
+              {(focusRelations.upstreamEdges.length > 0 ||
+                focusRelations.downstreamEdges.length > 0) && (
+                <div className="mt-3 pt-2.5 border-t border-[#ECE8E0] grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* 承接自（上游） */}
+                  <div className="min-w-0">
+                    <p
+                      className="text-[11px] font-medium mb-1.5"
+                      style={{ color: UPSTREAM_COLOR }}
+                    >
+                      ← 承接自（上游 {focusRelations.upstreamEdges.length} 篇）
+                    </p>
+                    {focusRelations.upstreamEdges.length > 0 ? (
+                      <ul className="space-y-1">
+                        {focusRelations.upstreamEdges.map((edge) => {
+                          const targetNode = layout.posById.get(edge.fromId)?.node;
+                          if (!targetNode) return null;
+                          return (
+                            <li key={`up-${edge.key}`}>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  focusNodeById(targetNode.paper_id, { select: true })
+                                }
+                                className="group w-full text-left rounded px-1.5 py-1 -mx-1.5 hover:bg-[#F2EFE8] transition-colors"
+                                title={`点击定位并选中：${targetNode.paper.title}`}
+                              >
+                                <p className="text-[11.5px] text-[#2A2825] group-hover:text-[#1B1A18] leading-snug line-clamp-1 font-paper-serif">
+                                  {targetNode.paper.title}
+                                </p>
+                                <p className="text-[10.5px] text-[#8C877E] tabular-nums">
+                                  {targetNode.paper.year ?? "未知年份"} ·{" "}
+                                  <span style={{ color: UPSTREAM_COLOR }}>
+                                    {edge.relationLabel}
+                                  </span>
+                                </p>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    ) : (
+                      <p className="text-[11px] text-[#A39E95]">暂无上游关联</p>
+                    )}
+                  </div>
+
+                  {/* 演进至（下游） */}
+                  <div className="min-w-0">
+                    <p
+                      className="text-[11px] font-medium mb-1.5"
+                      style={{ color: DOWNSTREAM_COLOR }}
+                    >
+                      → 演进至（下游 {focusRelations.downstreamEdges.length} 篇）
+                    </p>
+                    {focusRelations.downstreamEdges.length > 0 ? (
+                      <ul className="space-y-1">
+                        {focusRelations.downstreamEdges.map((edge) => {
+                          const targetNode = layout.posById.get(edge.toId)?.node;
+                          if (!targetNode) return null;
+                          return (
+                            <li key={`down-${edge.key}`}>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  focusNodeById(targetNode.paper_id, { select: true })
+                                }
+                                className="group w-full text-left rounded px-1.5 py-1 -mx-1.5 hover:bg-[#F2EFE8] transition-colors"
+                                title={`点击定位并选中：${targetNode.paper.title}`}
+                              >
+                                <p className="text-[11.5px] text-[#2A2825] group-hover:text-[#1B1A18] leading-snug line-clamp-1 font-paper-serif">
+                                  {targetNode.paper.title}
+                                </p>
+                                <p className="text-[10.5px] text-[#8C877E] tabular-nums">
+                                  {targetNode.paper.year ?? "未知年份"} ·{" "}
+                                  <span style={{ color: DOWNSTREAM_COLOR }}>
+                                    {edge.relationLabel}
+                                  </span>
+                                </p>
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    ) : (
+                      <p className="text-[11px] text-[#A39E95]">暂无下游关联</p>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
           ) : (
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[#8C877E] bg-[#FAF9F6]/90 px-3.5 py-2 rounded-md border border-[#ECE8E0]">
+            <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[11.5px] text-[#7A756D] bg-[#FAF9F6]/94 px-3.5 py-2 rounded-md border border-[#E4DFD6] shadow-[0_2px_10px_rgba(27,26,24,0.03)]">
               <span className="inline-flex items-center gap-1.5">
                 <span className="inline-block w-3 h-2.5 rounded-[2px] bg-[#F3EFE6] border-[1.5px] border-[#1B1A18]" />
                 <span>当前锚点</span>
@@ -1508,14 +2360,20 @@ export function LiteratureTreeView({
                 <span>历史锚点</span>
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="inline-block w-3 h-2.5 rounded-[2px] bg-[#FAF9F6] border border-dashed border-[#B8B2A7]" />
+                <span className="inline-block w-3 h-2.5 rounded-[2px] bg-[#FAF9F6] border border-dashed border-[#A49D92]" />
                 <span>推荐候选</span>
               </span>
               <span className="text-[#D4CFC6]" aria-hidden="true">
                 ·
               </span>
-              <span className="text-[#9B968D]">
-                拖拽画布平移，Ctrl/⌘ + 滚轮缩放，悬停节点可精读、换锚或双向生长
+              <span className="text-[#5C5852]">
+                箭头 A → B 表示 B 引用 / 演进自 A
+              </span>
+              <span className="text-[#D4CFC6]" aria-hidden="true">
+                ·
+              </span>
+              <span className="text-[#8C877E]">
+                滚轮缩放 · 拖拽平移 · 单击锁定关系 · 双击精读
               </span>
             </div>
           )}

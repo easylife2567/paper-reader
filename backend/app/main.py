@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import mimetypes
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1260,6 +1261,36 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if app_settings.static_dir is not None and app_settings.static_dir.is_dir():
+        static_root = app_settings.static_dir.resolve()
+        index_file = static_root / "index.html"
+        mimetypes.add_type("application/javascript", ".mjs")
+        mimetypes.add_type("application/wasm", ".wasm")
+
+        def _serve_spa_path(full_path: str) -> FileResponse:
+            cleaned = full_path.lstrip("/")
+            if cleaned == "api" or cleaned.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not Found")
+
+            if cleaned:
+                candidate = (static_root / cleaned).resolve()
+                if not candidate.is_relative_to(static_root):
+                    raise HTTPException(status_code=404, detail="Not Found")
+                if candidate.is_file():
+                    return FileResponse(candidate)
+
+            if index_file.is_file():
+                return FileResponse(index_file, media_type="text/html")
+            raise HTTPException(status_code=404, detail="Frontend bundle not found")
+
+        @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+        def serve_spa_root() -> FileResponse:
+            return _serve_spa_path("")
+
+        @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+        def serve_spa_fallback(full_path: str) -> FileResponse:
+            return _serve_spa_path(full_path)
 
     return app
 

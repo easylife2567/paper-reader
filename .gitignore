@@ -19,3 +19,12 @@ data/llm_settings.json
 data/recommender_config.json
 data/profile.json
 .DS_Store
+
+# Desktop packaging & PyInstaller artifacts
+backend/build/
+backend/dist/
+backend/.venv-build/
+desktop/node_modules/
+desktop/release/
+desktop/build/sidecar/
+desktop/build/icon.iconset/

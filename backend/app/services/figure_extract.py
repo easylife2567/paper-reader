@@ -26,7 +26,19 @@ _OTHER_FLOAT_START_RE = re.compile(
     r"^(?:Figure|Fig\.?|Table|Tab\.?|Algorithm|Alg\.?|Listing)\s+\d+\b",
     re.IGNORECASE,
 )
-_SECTION_HEADING_RE = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+[A-Z]|Appendix\b|References\b)")
+_SECTION_HEADING_RE = re.compile(
+    r"^(?:Abstract\b|\d+(?:\.\d+)*\.?\s+[A-Z]|Appendix\b|References\b|Acknowledgm?ents?\b)"
+)
+_EMAIL_OR_URL_RE = re.compile(
+    r"(?:[\w.+\-}]@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|mailto:|https?://|www\.[A-Za-z0-9.-]+\.[A-Za-z]{2,}|github\.com/)",
+    re.IGNORECASE,
+)
+_AFFILIATION_RE = re.compile(
+    r"\b(?:university|institute|department|college|school|laboratory|academy|correspond\w*|affiliation|key\s+lab|research\s+center|research\s+centre|polytechnic)\b",
+    re.IGNORECASE,
+)
+_PURE_PAGE_NUM_RE = re.compile(r"^\d{1,4}$")
+_ARXIV_STAMP_RE = re.compile(r"\barXiv:\s*\d{4}\.\d{4,5}", re.IGNORECASE)
 _BODY_REF_VERBS = frozenset(
     {
         "shows",
@@ -79,9 +91,10 @@ _BODY_REF_VERBS = frozenset(
     }
 )
 
+_EXTRACTOR_VERSION = 2
 _DEFAULT_ZOOM = 2.0
 _MAX_IMAGE_SIDE_PX = 1800
-_CROP_PADDING_PT = 8.0
+_CROP_PADDING_PT = 6.0
 _MIN_FIGURE_WIDTH_PT = 70.0
 _MIN_FIGURE_HEIGHT_PT = 36.0
 _MIN_CLUSTER_AREA_PT2 = 2500.0
@@ -227,26 +240,76 @@ def _cluster_rects(
 
 
 def _extract_page_text_blocks(page: pymupdf.Page) -> list[dict[str, Any]]:
-    raw_blocks = page.get_text("blocks") or []
+    raw_dict = page.get_text("dict") or {}
     items: list[dict[str, Any]] = []
-    for blk in raw_blocks:
-        if len(blk) < 7 or blk[6] != 0:
+    for blk in raw_dict.get("blocks") or []:
+        if blk.get("type") != 0:
             continue
-        x0, y0, x1, y1 = float(blk[0]), float(blk[1]), float(blk[2]), float(blk[3])
-        raw_text = str(blk[4] or "")
-        cleaned = _clean_block_text(raw_text)
+        bbox = blk.get("bbox")
+        if not bbox or len(bbox) != 4:
+            continue
+        x0, y0, x1, y1 = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+
+        line_texts: list[str] = []
+        weighted_size_sum = 0.0
+        weighted_chars = 0
+        max_size = 0.0
+        for ln in blk.get("lines") or []:
+            spans_text: list[str] = []
+            for sp in ln.get("spans") or []:
+                s_text = str(sp.get("text") or "")
+                if not s_text:
+                    continue
+                spans_text.append(s_text)
+                stripped = s_text.strip()
+                if stripped:
+                    sz = float(sp.get("size") or 0.0)
+                    if sz > 0.0:
+                        max_size = max(max_size, sz)
+                        n_chars = len(stripped)
+                        weighted_size_sum += sz * n_chars
+                        weighted_chars += n_chars
+            joined_line = "".join(spans_text).strip()
+            if joined_line:
+                line_texts.append(joined_line)
+
+        if not line_texts:
+            continue
+        cleaned = _clean_block_text("\n".join(line_texts))
         if not cleaned:
             continue
-        line_count = len([ln for ln in raw_text.splitlines() if ln.strip()])
+        avg_size = (weighted_size_sum / weighted_chars) if weighted_chars > 0 else max_size
+        word_count = len(cleaned.split())
         items.append(
             {
                 "rect": (x0, y0, x1, y1),
                 "text": cleaned,
-                "lines": line_count,
+                "lines": len(line_texts),
+                "avg_size": avg_size,
+                "max_size": max_size,
+                "word_count": word_count,
             }
         )
     items.sort(key=lambda b: (round(b["rect"][1], 1), round(b["rect"][0], 1)))
     return items
+
+
+def _estimate_body_font_size(text_blocks: list[dict[str, Any]]) -> float:
+    sizes = [
+        float(b["avg_size"])
+        for b in text_blocks
+        if len(b["text"]) >= 40 and float(b.get("avg_size") or 0.0) >= 6.0
+    ]
+    if not sizes:
+        sizes = [
+            float(b["avg_size"])
+            for b in text_blocks
+            if float(b.get("avg_size") or 0.0) >= 6.0
+        ]
+    if not sizes:
+        return 10.0
+    sizes.sort()
+    return sizes[len(sizes) // 2]
 
 
 def _find_page_captions(
@@ -302,15 +365,21 @@ def _find_page_captions(
     return captions, used_indices
 
 
-def _collect_visual_clusters(
+def _is_near_white_color(color: Any) -> bool:
+    if not isinstance(color, (tuple, list)) or not color:
+        return False
+    return all(isinstance(c, (int, float)) and c >= 0.97 for c in color)
+
+
+def _collect_visual_elements(
     page: pymupdf.Page,
     page_w: float,
     page_h: float,
-) -> list[tuple[float, float, float, float]]:
+) -> tuple[list[tuple[float, float, float, float]], list[tuple[float, float, float, float]]]:
     page_area = max(page_w * page_h, 1.0)
     raw_rects: list[tuple[float, float, float, float]] = []
 
-    # 1. Embedded raster images
+    # 1. Embedded raster images (including small diagram icons)
     try:
         image_infos = page.get_image_info(xrefs=True) or []
     except Exception:
@@ -328,50 +397,110 @@ def _collect_visual_clusters(
         )
         w, h = x1 - x0, y1 - y0
         area = w * h
-        if w < 14.0 or h < 14.0 or area < 300.0:
+        if w < 8.0 or h < 8.0 or area < 64.0:
             continue
         if area > 0.88 * page_area:
             continue
         raw_rects.append((x0, y0, x1, y1))
 
-    # 2. Vector drawings (diagrams, plots, flowcharts, axes)
+    # 2. Vector drawings with PDF clip-path scissor clamping so out-of-frame paths
+    #    cannot pull a figure's top boundary upward into headers/titles.
     try:
-        drawings = page.get_drawings() or []
+        drawings = page.get_drawings(extended=True) or []
     except Exception:
-        drawings = []
+        try:
+            drawings = page.get_drawings() or []
+        except Exception:
+            drawings = []
+
+    page_box = (0.0, 0.0, page_w, page_h)
+    clip_stack: list[tuple[int, tuple[float, float, float, float]]] = []
+
+    def _intersect_box(
+        a: tuple[float, float, float, float],
+        b: tuple[float, float, float, float],
+    ) -> tuple[float, float, float, float] | None:
+        ix0 = max(a[0], b[0])
+        iy0 = max(a[1], b[1])
+        ix1 = min(a[2], b[2])
+        iy1 = min(a[3], b[3])
+        if ix1 < ix0 or iy1 < iy0:
+            return None
+        return (ix0, iy0, ix1, iy1)
 
     for drw in drawings:
+        level = int(drw.get("level") or 0)
+        while clip_stack and clip_stack[-1][0] >= level:
+            clip_stack.pop()
+
+        drw_type = drw.get("type")
+        if drw_type == "clip":
+            sc = drw.get("scissor")
+            if sc is not None:
+                sc_box = _intersect_box(
+                    (float(sc.x0), float(sc.y0), float(sc.x1), float(sc.y1)),
+                    clip_stack[-1][1] if clip_stack else page_box,
+                )
+                if sc_box is not None:
+                    clip_stack.append((level, sc_box))
+            continue
+        if drw_type == "group":
+            continue
+
         rect = drw.get("rect")
         if rect is None:
             continue
-        x0 = max(0.0, float(rect.x0))
-        y0 = max(0.0, float(rect.y0))
-        x1 = min(page_w, float(rect.x1))
-        y1 = min(page_h, float(rect.y1))
+        color = drw.get("color")
+        fill = drw.get("fill")
+        if color is None and fill is None:
+            continue
+
+        raw_box = (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
+        clipped = _intersect_box(raw_box, clip_stack[-1][1] if clip_stack else page_box)
+        if clipped is None:
+            continue
+
+        x0, y0, x1, y1 = clipped
         w, h = x1 - x0, y1 - y0
         if w < 0.5 and h < 0.5:
             continue
-        # Filter header/footer rules
+        # Filter header/footer rules & decorative bars
         if y1 < page_h * 0.042 or y0 > page_h * 0.958:
+            continue
+        if y1 < page_h * 0.088 and h < 3.0:
             continue
         # Filter full-page borders/backgrounds
         if w > page_w * 0.92 and h > page_h * 0.88:
             continue
-        # Filter long thin horizontal/vertical page divider rules
-        if w > page_w * 0.48 and h < 3.0:
+        # Filter large borderless white canvas fills that could bridge separate regions
+        if color is None and _is_near_white_color(fill) and (w * h) > 0.40 * page_area:
             continue
-        if h > page_h * 0.50 and w < 3.0:
+        # Filter long thin horizontal/vertical page divider rules
+        if w > page_w * 0.42 and h < 3.0:
+            continue
+        if h > page_h * 0.45 and w < 3.0:
             continue
         raw_rects.append((x0, y0, x1, y1))
 
-    clusters = _cluster_rects(raw_rects, gap=16.0)
+    # Tighter gap (10pt) keeps adjacent figure primitives together without bridging
+    # typical 15-20pt two-column gutters or distant page decorations.
+    clusters = _cluster_rects(raw_rects, gap=10.0)
     filtered: list[tuple[float, float, float, float]] = []
     for r in clusters:
         w = r[2] - r[0]
         h = r[3] - r[1]
         if w >= 55.0 and h >= 30.0 and (w * h) >= _MIN_CLUSTER_AREA_PT2:
             filtered.append(r)
-    return filtered
+    return filtered, raw_rects
+
+
+def _collect_visual_clusters(
+    page: pymupdf.Page,
+    page_w: float,
+    page_h: float,
+) -> list[tuple[float, float, float, float]]:
+    clusters, _ = _collect_visual_elements(page, page_w, page_h)
+    return clusters
 
 
 def _column_bounds_for_caption(
@@ -387,18 +516,126 @@ def _column_bounds_for_caption(
     return (0.0, page_w)
 
 
+def _is_point_inside_any(
+    x: float,
+    y: float,
+    rects: list[tuple[float, float, float, float]],
+    *,
+    margin: float = 0.0,
+) -> bool:
+    for r in rects:
+        if (r[0] - margin) <= x <= (r[2] + margin) and (r[1] - margin) <= y <= (r[3] + margin):
+            return True
+    return False
+
+
 def _is_body_paragraph(
     blk: dict[str, Any],
     col_width: float,
+    *,
+    body_size: float = 10.0,
 ) -> bool:
     r = blk["rect"]
     w = r[2] - r[0]
     text_len = len(blk["text"])
     lines = int(blk["lines"])
-    if text_len >= 120 and (lines >= 3 or w >= col_width * 0.58):
+    avg_size = float(blk.get("avg_size") or body_size)
+    word_count = int(blk.get("word_count") or len(blk["text"].split()))
+
+    # Small diagram annotations (noticeably smaller than body font) should stay as labels
+    # unless they are very long multi-line paragraphs.
+    is_body_scale = avg_size >= body_size * 0.82
+    if text_len >= 120 and (lines >= 3 or w >= col_width * 0.58) and (is_body_scale or text_len >= 180):
         return True
-    if text_len >= 85 and lines >= 3 and w >= col_width * 0.45:
+    if text_len >= 85 and lines >= 3 and w >= col_width * 0.45 and is_body_scale:
         return True
+    # Shorter 1-2 line prose paragraphs at normal body font size (exclude numeric chart/table rows)
+    if avg_size >= body_size * 0.88 and w >= col_width * 0.68 and word_count >= 10:
+        tokens = blk["text"].split()
+        alpha_words = sum(1 for tok in tokens if any(ch.isalpha() for ch in tok) and not any(ch.isdigit() for ch in tok))
+        if alpha_words >= 9 and (alpha_words / max(len(tokens), 1)) >= 0.65:
+            return True
+    return False
+
+
+def _is_text_barrier(
+    blk: dict[str, Any],
+    *,
+    col_width: float,
+    page_w: float,
+    page_h: float,
+    page_num: int,
+    body_size: float,
+    visual_clusters: list[tuple[float, float, float, float]],
+) -> bool:
+    r = blk["rect"]
+    w = r[2] - r[0]
+    h = r[3] - r[1]
+    text = blk["text"]
+    text_len = len(text)
+    avg_size = float(blk.get("avg_size") or body_size)
+    max_size = float(blk.get("max_size") or avg_size)
+    word_count = int(blk.get("word_count") or len(text.split()))
+
+    # 1. Running headers, footers, page numbers, and side arXiv stamps
+    if r[3] <= page_h * 0.088 and (w >= page_w * 0.20 or text_len >= 18 or _PURE_PAGE_NUM_RE.match(text)):
+        return True
+    if r[1] >= page_h * 0.915:
+        return True
+    if _ARXIV_STAMP_RE.search(text):
+        return True
+    if (r[2] <= page_w * 0.08 or r[0] >= page_w * 0.92) and h > max(w * 3.5, 40.0):
+        return True
+
+    # 2. Emails, correspondence links, and URLs are never diagram labels
+    if _EMAIL_OR_URL_RE.search(text):
+        return True
+
+    # 3. Other float captions (Table / Algorithm / Listing) and section/abstract headings
+    if _OTHER_FLOAT_START_RE.match(text):
+        return True
+    if _SECTION_HEADING_RE.match(text) and avg_size >= body_size * 0.88:
+        return True
+
+    # 4. Prominent title headings (large font in upper half of page)
+    if max_size >= body_size * 1.25 and text_len >= 8 and r[1] <= page_h * (0.50 if page_num == 1 else 0.40):
+        return True
+
+    # 5. First-page front matter: affiliations, centered/wide title & author lines
+    if page_num == 1 and r[1] <= page_h * 0.40:
+        if _AFFILIATION_RE.search(text) and word_count >= 2:
+            return True
+        spans_midline = r[0] < page_w * 0.44 and r[2] > page_w * 0.56 and w >= page_w * 0.24
+        if spans_midline and avg_size >= body_size * 0.80:
+            cx, cy = (r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5
+            # Guard against diagram sub-captions inside a wide first-page figure
+            if not _is_point_inside_any(cx, cy, visual_clusters, margin=2.0):
+                has_visual_above = any(
+                    cl[3] <= r[1] + 4.0 and (cl[2] - cl[0]) >= page_w * 0.35
+                    for cl in visual_clusters
+                )
+                if not has_visual_above:
+                    return True
+
+    # 6. Normal prose paragraphs
+    if _is_body_paragraph(blk, col_width, body_size=body_size):
+        return True
+
+    return False
+
+
+def _rect_overlaps_any(
+    rect: tuple[float, float, float, float],
+    blockers: list[tuple[float, float, float, float]],
+    *,
+    min_ox: float = 10.0,
+    min_oy: float = 3.0,
+) -> bool:
+    for br in blockers:
+        ox = min(rect[2], br[2]) - max(rect[0], br[0])
+        oy = min(rect[3], br[3]) - max(rect[1], br[1])
+        if ox > min_ox and oy > min_oy:
+            return True
     return False
 
 
@@ -412,10 +649,10 @@ def _has_blocker_between(
         return False
     for br in blockers:
         # Blocker must lie vertically between y_top and y_bottom and overlap horizontally
-        if br[3] <= y_top + 4.0 or br[1] >= y_bottom - 4.0:
+        if br[3] <= y_top + 3.0 or br[1] >= y_bottom - 3.0:
             continue
         overlap_x = min(x_span[1], br[2]) - max(x_span[0], br[0])
-        if overlap_x > 24.0:
+        if overlap_x > 16.0:
             return True
     return False
 
@@ -429,29 +666,103 @@ def _locate_figure_bbox(
     visual_clusters: list[tuple[float, float, float, float]],
     page_w: float,
     page_h: float,
+    page_num: int = 1,
+    raw_visual_rects: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[tuple[float, float, float, float], str] | None:
     col_x0, col_x1 = _column_bounds_for_caption(cap_rect, page_w)
     col_w = max(col_x1 - col_x0, 1.0)
+    is_single_col = col_w < 0.75 * page_w
     cx0, cy0, cx1, cy1 = cap_rect
+    body_size = _estimate_body_font_size(text_blocks)
 
-    body_rects: list[tuple[float, float, float, float]] = []
+    barrier_rects: list[tuple[float, float, float, float]] = []
     short_label_rects: list[tuple[float, float, float, float]] = []
+    title_bottom_p1 = 0.0
     for idx, blk in enumerate(text_blocks):
         if idx in caption_block_indices:
             continue
-        if _is_body_paragraph(blk, col_w):
-            body_rects.append(blk["rect"])
+        if _is_text_barrier(
+            blk,
+            col_width=col_w,
+            page_w=page_w,
+            page_h=page_h,
+            page_num=page_num,
+            body_size=body_size,
+            visual_clusters=visual_clusters,
+        ):
+            barrier_rects.append(blk["rect"])
+            br = blk["rect"]
+            if (
+                page_num == 1
+                and float(blk.get("max_size") or 0.0) >= body_size * 1.25
+                and br[1] <= page_h * 0.35
+                and (br[2] - br[0]) > (br[3] - br[1])
+                and not _ARXIV_STAMP_RE.search(blk["text"])
+            ):
+                title_bottom_p1 = max(title_bottom_p1, br[3])
         else:
             short_label_rects.append(blk["rect"])
 
+    # On page 1, expand the front-matter zone to also cover short author/org/metadata lines
+    # sandwiched below the title or immediately centered underneath the title/author block
+    # (e.g., short company affiliations like "Stability AI" / "OpenAI").
+    if page_num == 1 and title_bottom_p1 > 0.0:
+        front_matter_floor = max(
+            (br[3] for br in barrier_rects if br[1] >= title_bottom_p1 - 4.0 and br[3] <= page_h * 0.42),
+            default=title_bottom_p1,
+        )
+        # Iteratively absorb centered non-visual metadata lines directly below front_matter_floor
+        short_label_meta = [
+            blk for idx, blk in enumerate(text_blocks)
+            if idx not in caption_block_indices and blk["rect"] in short_label_rects
+        ]
+        moved_rects: set[tuple[float, float, float, float]] = set()
+        changed_fm = True
+        while changed_fm:
+            changed_fm = False
+            for blk in short_label_meta:
+                lr = blk["rect"]
+                if lr in moved_rects:
+                    continue
+                if lr[3] > page_h * 0.42:
+                    continue
+                cx, cy = (lr[0] + lr[2]) * 0.5, (lr[1] + lr[3]) * 0.5
+                if _is_point_inside_any(cx, cy, visual_clusters, margin=2.0):
+                    continue
+                sandwiched = title_bottom_p1 - 2.0 <= lr[1] and lr[3] <= front_matter_floor + 2.0
+                directly_below_centered = (
+                    0.0 <= (lr[1] - front_matter_floor) <= 16.0
+                    and abs(cx - page_w * 0.5) <= page_w * 0.12
+                    and float(blk.get("avg_size") or body_size) >= body_size * 0.85
+                    and not any(cl[3] <= lr[1] + 2.0 and (cl[2] - cl[0]) >= page_w * 0.30 for cl in visual_clusters)
+                )
+                if sandwiched or directly_below_centered:
+                    barrier_rects.append(lr)
+                    moved_rects.add(lr)
+                    front_matter_floor = max(front_matter_floor, lr[3])
+                    changed_fm = True
+        if moved_rects:
+            short_label_rects = [lr for lr in short_label_rects if lr not in moved_rects]
+
     other_caps = [r for r in all_caption_rects if r != cap_rect]
-    blockers = body_rects + other_caps
+    blockers = barrier_rects + other_caps
+
+    def _cluster_matches_column(cl: tuple[float, float, float, float]) -> bool:
+        cl_w = max(cl[2] - cl[0], 1.0)
+        overlap_col = min(col_x1, cl[2]) - max(col_x0, cl[0])
+        if is_single_col:
+            if overlap_col < min(36.0, cl_w * 0.60):
+                return False
+            # Do not pull wide cross-column or opposite-column graphics into a single-column figure
+            if cl[0] < col_x0 - 24.0 or cl[2] > col_x1 + 24.0:
+                return False
+            return True
+        return overlap_col >= min(40.0, cl_w * 0.35)
 
     def select_clusters(direction: str) -> tuple[float, float, float, float] | None:
         candidates: list[tuple[float, tuple[float, float, float, float]]] = []
         for cl in visual_clusters:
-            overlap_col = min(col_x1, cl[2]) - max(col_x0, cl[0])
-            if overlap_col < min(40.0, (cl[2] - cl[0]) * 0.35):
+            if not _cluster_matches_column(cl):
                 continue
             if direction == "above":
                 if cl[3] > cy0 + 8.0:
@@ -459,7 +770,8 @@ def _locate_figure_bbox(
                 dist = max(0.0, cy0 - cl[3])
                 if dist > page_h * 0.62:
                     continue
-                if _has_blocker_between(cl[3], cy0, (min(col_x0, cl[0]), max(col_x1, cl[2])), blockers):
+                check_x = (max(col_x0, min(cx0, cl[0])), min(col_x1, max(cx1, cl[2])))
+                if _has_blocker_between(cl[3], cy0, check_x, blockers):
                     continue
                 candidates.append((dist, cl))
             else:
@@ -468,7 +780,8 @@ def _locate_figure_bbox(
                 dist = max(0.0, cl[1] - cy1)
                 if dist > page_h * 0.55:
                     continue
-                if _has_blocker_between(cy1, cl[1], (min(col_x0, cl[0]), max(col_x1, cl[2])), blockers):
+                check_x = (max(col_x0, min(cx0, cl[0])), min(col_x1, max(cx1, cl[2])))
+                if _has_blocker_between(cy1, cl[1], check_x, blockers):
                     continue
                 candidates.append((dist, cl))
 
@@ -477,55 +790,88 @@ def _locate_figure_bbox(
 
         candidates.sort(key=lambda item: item[0])
         chosen = candidates[0][1]
+        remaining = [cl for _, cl in candidates[1:]]
 
-        # Expand to include adjacent sub-panels that belong to the same figure.
-        for _, cl in candidates[1:]:
-            if direction == "above":
-                v_gap = chosen[1] - cl[3] if cl[3] <= chosen[1] else cl[1] - chosen[3]
-                if v_gap <= 36.0 and not _has_blocker_between(
-                    min(chosen[1], cl[1]),
-                    max(chosen[3], cl[3]),
-                    (min(chosen[0], cl[0]), max(chosen[2], cl[2])),
-                    blockers,
-                ):
-                    chosen = _union_rect(chosen, cl)
-            else:
-                v_gap = cl[1] - chosen[3] if cl[1] >= chosen[3] else chosen[1] - cl[3]
-                if v_gap <= 36.0 and not _has_blocker_between(
-                    min(chosen[1], cl[1]),
-                    max(chosen[3], cl[3]),
-                    (min(chosen[0], cl[0]), max(chosen[2], cl[2])),
-                    blockers,
-                ):
-                    chosen = _union_rect(chosen, cl)
+        # Iteratively merge only nearby sub-panels connected horizontally (side-by-side)
+        # or vertically (stacked sub-blocks) without crossing any text barrier.
+        max_h_gap = 32.0 if is_single_col else page_w * 0.28
+        max_v_gap = 48.0
+        changed = True
+        while changed and remaining:
+            changed = False
+            next_remaining: list[tuple[float, float, float, float]] = []
+            for cl in remaining:
+                h_gap = max(0.0, max(chosen[0] - cl[2], cl[0] - chosen[2]))
+                v_gap = max(0.0, max(chosen[1] - cl[3], cl[1] - chosen[3]))
+                v_overlap = min(chosen[3], cl[3]) - max(chosen[1], cl[1])
+                same_band = (v_overlap > 0.0 or v_gap <= 14.0) and h_gap <= max_h_gap
+                stacked_aligned = h_gap <= 24.0 and v_gap <= max_v_gap
+                if same_band or stacked_aligned:
+                    cand_union = _union_rect(chosen, cl)
+                    if direction == "above":
+                        blocked = _has_blocker_between(
+                            cand_union[1], cy0, (cand_union[0], cand_union[2]), blockers
+                        ) or _rect_overlaps_any(cand_union, blockers)
+                    else:
+                        blocked = _has_blocker_between(
+                            cy1, cand_union[3], (cand_union[0], cand_union[2]), blockers
+                        ) or _rect_overlaps_any(cand_union, blockers)
+                    if not blocked:
+                        chosen = cand_union
+                        changed = True
+                        continue
+                next_remaining.append(cl)
+            remaining = next_remaining
 
-        # Include short diagram labels inside or immediately bordering the visual bbox.
-        for lr in short_label_rects:
-            if direction == "above" and lr[3] > cy0 - 1.5:
-                continue
-            if direction == "below" and lr[1] < cy1 + 1.5:
-                continue
-            if _rects_touch(chosen, lr, gap=14.0):
-                # Ensure label doesn't push past a body blocker
-                candidate_union = _union_rect(chosen, lr)
-                if direction == "above" and not _has_blocker_between(
-                    candidate_union[1], cy0, (candidate_union[0], candidate_union[2]), blockers
+        # Include short diagram labels inside or immediately bordering the visual bbox,
+        # strictly staying inside column bounds and outside all text barriers.
+        absorbed = [False] * len(short_label_rects)
+        changed = True
+        while changed:
+            changed = False
+            for i, lr in enumerate(short_label_rects):
+                if absorbed[i]:
+                    continue
+                if direction == "above" and lr[3] > cy0 - 1.5:
+                    continue
+                if direction == "below" and lr[1] < cy1 + 1.5:
+                    continue
+                if is_single_col and (lr[0] < col_x0 - 16.0 or lr[2] > col_x1 + 16.0):
+                    continue
+                if not _rects_touch(chosen, lr, gap=14.0):
+                    continue
+                cand_union = _union_rect(chosen, lr)
+                if _rect_overlaps_any(cand_union, blockers):
+                    continue
+                if direction == "above" and _has_blocker_between(
+                    cand_union[1], cy0, (cand_union[0], cand_union[2]), blockers
                 ):
-                    chosen = candidate_union
-                elif direction == "below" and not _has_blocker_between(
-                    cy1, candidate_union[3], (candidate_union[0], candidate_union[2]), blockers
+                    continue
+                if direction == "below" and _has_blocker_between(
+                    cy1, cand_union[3], (cand_union[0], cand_union[2]), blockers
                 ):
-                    chosen = candidate_union
+                    continue
+                chosen = cand_union
+                absorbed[i] = True
+                changed = True
 
-        # Apply clean padding while excluding caption and body text overlap.
+        # Apply clean padding while strictly clamping against caption and text barriers.
         px0 = max(0.0, chosen[0] - _CROP_PADDING_PT)
         py0 = max(0.0, chosen[1] - _CROP_PADDING_PT)
         px1 = min(page_w, chosen[2] + _CROP_PADDING_PT)
         py1 = min(page_h, chosen[3] + _CROP_PADDING_PT)
         if direction == "above":
             py1 = min(py1, cy0 - 2.0)
+            for br in blockers:
+                ox = min(px1, br[2]) - max(px0, br[0])
+                if ox > 10.0 and br[3] <= chosen[1] + 6.0:
+                    py0 = max(py0, br[3] + 3.0)
         else:
             py0 = max(py0, cy1 + 2.0)
+            for br in blockers:
+                ox = min(px1, br[2]) - max(px0, br[0])
+                if ox > 10.0 and br[1] >= chosen[3] - 6.0:
+                    py1 = min(py1, br[1] - 3.0)
 
         if (px1 - px0) < _MIN_FIGURE_WIDTH_PT or (py1 - py0) < _MIN_FIGURE_HEIGHT_PT:
             return None
@@ -539,21 +885,42 @@ def _locate_figure_bbox(
     if below_bbox is not None:
         return below_bbox, "visual_below"
 
-    # Conservative fallback above caption when no explicit drawing/image bbox was clustered
-    header_floor = max(18.0, page_h * 0.045)
+    # Conservative fallback above caption: strictly bounded below the nearest text barrier
+    # (titles, authors, affiliations, emails, headers, prose, other captions).
+    header_floor = max(24.0, page_h * 0.08)
     safe_top = header_floor
     for br in blockers:
         overlap_col = min(col_x1, br[2]) - max(col_x0, br[0])
-        if overlap_col > 24.0 and br[3] <= cy0 - 4.0:
+        if overlap_col > 12.0 and br[3] <= cy0 - 4.0:
             safe_top = max(safe_top, br[3] + 4.0)
 
     avail_h = (cy0 - 4.0) - safe_top
-    if avail_h >= 65.0:
-        crop_top = max(safe_top, (cy0 - 4.0) - page_h * 0.48)
+    if avail_h >= 50.0:
+        crop_top = max(safe_top, (cy0 - 4.0) - page_h * 0.38)
         fx0 = max(12.0, col_x0 + 6.0)
         fx1 = min(page_w - 12.0, col_x1 - 6.0)
         fy0 = crop_top
         fy1 = cy0 - 3.0
+
+        # Tighten fallback bounds around any small visual/label elements inside the safe zone
+        in_zone: list[tuple[float, float, float, float]] = []
+        for elem in (raw_visual_rects or []) + short_label_rects:
+            if elem[1] >= safe_top - 2.0 and elem[3] <= fy1 + 2.0:
+                if elem[2] >= fx0 and elem[0] <= fx1:
+                    if not is_single_col or (elem[0] >= col_x0 - 16.0 and elem[2] <= col_x1 + 16.0):
+                        in_zone.append(elem)
+        if in_zone:
+            ux0 = min(e[0] for e in in_zone)
+            uy0 = min(e[1] for e in in_zone)
+            ux1 = max(e[2] for e in in_zone)
+            uy1 = max(e[3] for e in in_zone)
+            tight_x0 = max(fx0, ux0 - _CROP_PADDING_PT)
+            tight_y0 = max(safe_top, uy0 - _CROP_PADDING_PT)
+            tight_x1 = min(fx1, ux1 + _CROP_PADDING_PT)
+            tight_y1 = min(fy1, uy1 + _CROP_PADDING_PT)
+            if (tight_x1 - tight_x0) >= _MIN_FIGURE_WIDTH_PT and (tight_y1 - tight_y0) >= _MIN_FIGURE_HEIGHT_PT:
+                return (tight_x0, tight_y0, tight_x1, tight_y1), "fallback_above"
+
         if (fx1 - fx0) >= _MIN_FIGURE_WIDTH_PT and (fy1 - fy0) >= _MIN_FIGURE_HEIGHT_PT:
             return (fx0, fy0, fx1, fy1), "fallback_above"
 
@@ -610,7 +977,11 @@ def _load_cached_manifest(
         return None
     if not isinstance(raw, dict):
         return None
-    if raw.get("paper_id") != paper_id or raw.get("pdf_mtime") != pdf_mtime:
+    if (
+        raw.get("extractor_version") != _EXTRACTOR_VERSION
+        or raw.get("paper_id") != paper_id
+        or raw.get("pdf_mtime") != pdf_mtime
+    ):
         return None
     figures = raw.get("figures")
     if not isinstance(figures, list):
@@ -662,7 +1033,7 @@ def extract_core_figures(
             if not captions:
                 continue
 
-            visual_clusters = _collect_visual_clusters(page, page_w, page_h)
+            visual_clusters, raw_visual_rects = _collect_visual_elements(page, page_w, page_h)
             all_cap_rects = [c["rect"] for c in captions]
 
             for cap in captions:
@@ -675,6 +1046,8 @@ def extract_core_figures(
                     visual_clusters=visual_clusters,
                     page_w=page_w,
                     page_h=page_h,
+                    page_num=page_num,
+                    raw_visual_rects=raw_visual_rects,
                 )
                 if located is None:
                     continue
@@ -752,6 +1125,7 @@ def extract_core_figures(
     _write_manifest_atomic(
         out_dir / "manifest.json",
         {
+            "extractor_version": _EXTRACTOR_VERSION,
             "paper_id": paper_id,
             "pdf_mtime": pdf_mtime,
             "figures": extracted_figures,
@@ -809,11 +1183,13 @@ def resolve_paper_figure_file(
     if target.parent != out_dir:
         raise ValueError("Invalid figure id")
 
-    if not target.is_file():
-        pdf_path_str = row["pdf_path"]
-        if pdf_path_str and Path(pdf_path_str).is_file():
+    pdf_path_str = row["pdf_path"]
+    if pdf_path_str and Path(pdf_path_str).is_file():
+        pdf_file = Path(pdf_path_str)
+        pdf_mtime = pdf_file.stat().st_mtime
+        if not target.is_file() or _load_cached_manifest(out_dir, paper_id, pdf_mtime) is None:
             extract_core_figures(
-                pdf_path=Path(pdf_path_str),
+                pdf_path=pdf_file,
                 output_dir=out_dir,
                 paper_id=paper_id,
             )

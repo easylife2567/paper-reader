@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -282,3 +283,273 @@ def test_figure_api_endpoints_png_traversal_and_passcode_guard(tmp_path: Path) -
         assert client.post("/api/auth/login", json={"passcode": "guard-fig-88"}).status_code == 200
         assert client.get(f"/api/papers/{paper['id']}/figures").status_code == 200
         assert client.get(first["url"]).status_code == 200
+
+
+def make_two_column_front_page_pdf(
+    output_path: Path,
+    *,
+    include_vector_boxes: bool = True,
+) -> Path:
+    """Create a realistic two-column front page modeled after GASim:
+    spanning title, authors, affiliations, emails, left-column abstract/body,
+    and a right-column Figure 1 with top pills/icons and internal short labels.
+    """
+    doc = pymupdf.open()
+    p1 = doc.new_page(width=612, height=792)
+
+    # Spanning title (2 lines, large font)
+    p1.insert_textbox(
+        pymupdf.Rect(72, 54, 540, 102),
+        "GASim: A Graph-Accelerated Hybrid Framework for Social Simulation",
+        fontsize=16,
+        align=1,
+    )
+    # Spanning authors (2 lines)
+    p1.insert_textbox(
+        pymupdf.Rect(90, 108, 522, 138),
+        "Alice Sun1, Hantao Yao1, Allen He2,\nBob Zhang1, Wu Liu1*",
+        fontsize=10.5,
+        align=1,
+    )
+    # Spanning affiliations (2 lines)
+    p1.insert_textbox(
+        pymupdf.Rect(95, 144, 517, 172),
+        "1 University of Science and Technology of China,\n2 School Park Lane Harbour",
+        fontsize=9.5,
+        align=1,
+    )
+    # Spanning emails (2 lines, y: 176..204)
+    p1.insert_textbox(
+        pymupdf.Rect(95, 176, 517, 206),
+        "{asun, htyao}@mail.ustc.edu.cn, allenhethis@outlook.com,\n{bzhang3, liuwu}@ustc.edu.cn",
+        fontsize=9.0,
+        align=1,
+    )
+
+    # Left column: Abstract + Introduction
+    p1.insert_text(pymupdf.Point(56, 232), "Abstract", fontsize=11.5)
+    p1.insert_textbox(
+        pymupdf.Rect(56, 240, 290, 420),
+        (
+            "Large-scale social simulation combines LLM-driven core agents with lightweight "
+            "agent-based modeling. However, existing hybrid frameworks suffer from severe "
+            "retrieval and sequential execution bottlenecks. Figure 1 illustrates how GASim "
+            "replaces sequential retrieval and ABM execution with graph-accelerated pipelines "
+            "for substantially lower latency."
+        ),
+        fontsize=9.5,
+    )
+    p1.insert_text(pymupdf.Point(56, 442), "1. Introduction", fontsize=11.5)
+    p1.insert_textbox(
+        pymupdf.Rect(56, 450, 290, 620),
+        (
+            "Simulating realistic social dynamics requires modeling both deliberative reasoning "
+            "and large populations of background agents. Previous hybrid systems invoke LLM "
+            "retrieval on every step and update background agents sequentially."
+        ),
+        fontsize=9.5,
+    )
+
+    # Right column: Figure 1 below emails (y: 232..386)
+    if include_vector_boxes:
+        # Top center icon cluster (y: 232..252)
+        p1.draw_circle(pymupdf.Point(432, 242), 8.0, color=(0.2, 0.3, 0.5), fill=(0.9, 0.94, 1.0), width=1.0)
+        # Slow / Fast pills (y: 254..269)
+        p1.draw_rect(pymupdf.Rect(334, 254, 412, 269), color=(0.5, 0.1, 0.1), fill=(0.55, 0.12, 0.12), width=1.0)
+        p1.insert_text(pymupdf.Point(358, 264), "Slow", fontsize=8.0)
+        p1.draw_rect(pymupdf.Rect(452, 254, 530, 269), color=(0.1, 0.3, 0.6), fill=(0.15, 0.38, 0.68), width=1.0)
+        p1.insert_text(pymupdf.Point(478, 264), "Fast", fontsize=8.0)
+        # Left sub-frame (traditional hybrid)
+        p1.draw_rect(pymupdf.Rect(318, 272, 428, 384), color=(0.85, 0.65, 0.6), fill=(0.99, 0.96, 0.95), width=1.2)
+        p1.insert_text(pymupdf.Point(332, 286), "LLM-based Retrieval", fontsize=7.5)
+        p1.insert_text(pymupdf.Point(336, 336), "Sequential ABM", fontsize=7.5)
+        # Right sub-frame (GASim)
+        p1.draw_rect(pymupdf.Rect(436, 272, 546, 384), color=(0.45, 0.68, 0.88), fill=(0.95, 0.98, 1.0), width=1.2)
+        p1.insert_text(pymupdf.Point(456, 286), "Graph Retrieval", fontsize=7.5)
+        p1.insert_text(pymupdf.Point(448, 318), "Graph Propagation", fontsize=7.5)
+        p1.insert_text(pymupdf.Point(444, 336), "Graph-Parallel ABM", fontsize=7.5)
+    else:
+        # Fallback-only case: no large visual cluster, only diagram short labels & tiny arrows
+        p1.insert_text(pymupdf.Point(345, 264), "Slow", fontsize=8.0)
+        p1.insert_text(pymupdf.Point(475, 264), "Fast", fontsize=8.0)
+        p1.insert_text(pymupdf.Point(332, 300), "LLM-based Retrieval", fontsize=8.0)
+        p1.insert_text(pymupdf.Point(452, 300), "Graph Retrieval", fontsize=8.0)
+        p1.insert_text(pymupdf.Point(336, 348), "Sequential ABM", fontsize=8.0)
+        p1.insert_text(pymupdf.Point(444, 348), "Graph-Parallel ABM", fontsize=8.0)
+
+    # Right column caption below Figure 1 (y: 396..436)
+    p1.insert_textbox(
+        pymupdf.Rect(314, 396, 550, 440),
+        (
+            "Figure 1: Comparison between traditional hybrid social simulation frameworks "
+            "and our graph-accelerated GASim pipeline."
+        ),
+        fontsize=9.0,
+    )
+
+    # Right column body below caption
+    p1.insert_textbox(
+        pymupdf.Rect(314, 452, 550, 620),
+        (
+            "As shown in Figure 1, core agents retrieve memory via lightweight graph lookup "
+            "instead of repeated LLM calls, while background agents execute in parallel."
+        ),
+        fontsize=9.5,
+    )
+
+    # Page 2: Running header + side-by-side spanning Figure 2 + single-column Figure 3
+    p2 = doc.new_page(width=612, height=792)
+    p2.insert_textbox(
+        pymupdf.Rect(140, 38, 472, 52),
+        "GASim: A Graph-Accelerated Hybrid Framework for Social Simulation",
+        fontsize=9.0,
+        align=1,
+    )
+    p2.draw_line(pymupdf.Point(56, 55), pymupdf.Point(556, 55), color=(0.2, 0.2, 0.2), width=0.8)
+
+    # Side-by-side panels (a) and (b) for spanning Figure 2 (y: 72..188)
+    p2.draw_rect(pymupdf.Rect(72, 72, 260, 188), color=(0.2, 0.3, 0.5), fill=(0.95, 0.97, 1.0), width=1.2)
+    p2.insert_text(pymupdf.Point(110, 130), "(a) Latency", fontsize=8.5)
+    p2.draw_rect(pymupdf.Rect(352, 72, 540, 188), color=(0.2, 0.5, 0.3), fill=(0.95, 1.0, 0.97), width=1.2)
+    p2.insert_text(pymupdf.Point(390, 130), "(b) Throughput", fontsize=8.5)
+    p2.insert_textbox(
+        pymupdf.Rect(68, 200, 544, 226),
+        "Figure 2: Side-by-side scaling comparison across latency and throughput.",
+        fontsize=9.0,
+    )
+
+    # Body paragraph separating Figure 2 and right-column Figure 3
+    p2.insert_textbox(
+        pymupdf.Rect(314, 240, 550, 320),
+        (
+            "We further evaluate memory overhead under dense interaction graphs and observe "
+            "that graph propagation stays linear with respect to active agent count across "
+            "all tested population sizes."
+        ),
+        fontsize=9.5,
+    )
+
+    # Right-column Figure 3 below body paragraph (y: 340..445)
+    p2.draw_rect(pymupdf.Rect(326, 340, 538, 445), color=(0.3, 0.3, 0.3), fill=(0.97, 0.97, 0.97), width=1.2)
+    p2.insert_text(pymupdf.Point(360, 392), "Memory Usage", fontsize=8.5)
+    p2.insert_textbox(
+        pymupdf.Rect(314, 456, 550, 488),
+        "Figure 3: Peak memory consumption in the right column.",
+        fontsize=9.0,
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(output_path))
+    doc.close()
+    return output_path
+
+
+def test_two_column_front_page_excludes_title_authors_emails_and_keeps_full_figure(tmp_path: Path) -> None:
+    pdf_path = make_two_column_front_page_pdf(tmp_path / "gasim_like.pdf", include_vector_boxes=True)
+    out_dir = tmp_path / "cache" / "figures" / "pap_gasim"
+
+    figures = extract_core_figures(pdf_path, out_dir, "pap_gasim", max_figures=5)
+    by_id = {f["id"]: f for f in figures}
+    assert {"fig_1", "fig_2", "fig_3"} <= set(by_id.keys())
+
+    fig1 = by_id["fig_1"]
+    x0, y0, x1, y1 = fig1["bbox"]
+    # Strictly below spanning title/authors/affiliations/emails (email ends ~y=206)
+    assert y0 > 206.0, f"Figure 1 y0={y0} intruded into title/author/email front-matter"
+    # Must stay inside right column and above caption (caption starts y=396)
+    assert x0 >= 295.0, f"Figure 1 x0={x0} spilled into left column"
+    assert y1 <= 396.0
+    # Must include top icon (y=234) and full bottom sub-frames (y=384, x=318..546)
+    assert y0 <= 236.0, f"Figure 1 y0={y0} clipped top icon/pills"
+    assert y1 >= 384.0, f"Figure 1 y1={y1} clipped bottom of sub-frames"
+    assert x0 <= 318.0 and x1 >= 546.0
+
+    # Verify clipped PDF text inside Figure 1 bbox contains all diagram labels and ZERO front-matter text
+    with pymupdf.open(str(pdf_path)) as doc:
+        clipped_text = doc[0].get_text("text", clip=pymupdf.Rect(x0, y0, x1, y1))
+    for forbidden in ("GASim:", "Framework", "Hantao Yao", "University", "ustc.edu.cn", "outlook.com", "Abstract"):
+        assert forbidden not in clipped_text, f"Forbidden front-matter text {forbidden!r} leaked into fig_1"
+    for expected in ("Slow", "Fast", "LLM-based Retrieval", "Graph Retrieval", "Sequential ABM", "Graph-Parallel ABM"):
+        assert expected in clipped_text, f"Diagram label {expected!r} was clipped out of fig_1"
+
+    # Page 2 spanning Figure 2: excludes running header (y<=55) and merges both side-by-side sub-panels
+    fig2 = by_id["fig_2"]
+    f2x0, f2y0, f2x1, f2y1 = fig2["bbox"]
+    assert f2y0 > 55.0, f"Figure 2 y0={f2y0} intruded into running header"
+    assert f2x0 <= 72.0 and f2x1 >= 540.0, f"Figure 2 failed to merge side-by-side sub-panels: {fig2['bbox']}"
+    assert f2y1 <= 200.0
+
+    # Page 2 right-column Figure 3: stays strictly below body paragraph (y<=320) and in right column
+    fig3 = by_id["fig_3"]
+    assert fig3["bbox"][0] >= 300.0
+    assert fig3["bbox"][1] >= 320.0
+    assert fig3["bbox"][3] <= 456.0
+
+
+def test_two_column_front_page_fallback_never_crosses_email_or_title_barriers(tmp_path: Path) -> None:
+    pdf_path = make_two_column_front_page_pdf(tmp_path / "gasim_fallback.pdf", include_vector_boxes=False)
+    out_dir = tmp_path / "cache" / "figures" / "pap_gasim_fb"
+
+    figures = extract_core_figures(pdf_path, out_dir, "pap_gasim_fb", max_figures=5)
+    by_id = {f["id"]: f for f in figures}
+    assert "fig_1" in by_id
+
+    x0, y0, x1, y1 = by_id["fig_1"]["bbox"]
+    # Even under fallback_above, y0 must stay strictly below email/affiliation/title barriers
+    assert y0 > 206.0, f"Fallback Figure 1 y0={y0} crossed front-matter email barrier"
+    assert x0 >= 290.0
+    assert y1 <= 396.0
+    with pymupdf.open(str(pdf_path)) as doc:
+        clipped_text = doc[0].get_text("text", clip=pymupdf.Rect(x0, y0, x1, y1))
+    for forbidden in ("GASim:", "Hantao Yao", "University", "ustc.edu.cn", "outlook.com"):
+        assert forbidden not in clipped_text
+    assert "Slow" in clipped_text and "Graph-Parallel ABM" in clipped_text
+
+
+def test_stale_manifest_version_auto_reextracts_on_read_and_file_resolve(tmp_path: Path) -> None:
+    client, settings, db = _build_test_app(tmp_path)
+    pdf_path = make_two_column_front_page_pdf(settings.pdf_dir / "gasim_cache.pdf", include_vector_boxes=True)
+    paper = _seed_paper(db, pdf_path=pdf_path)
+
+    # Seed a legacy v1/unversioned manifest with a bad cropped bbox and dummy PNG bytes
+    out_dir = settings.resolved_cache_dir / "figures" / paper["id"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stale_png = out_dir / "fig_1.png"
+    stale_png.write_bytes(b"STALE_OLD_CROPPED_PNG")
+    (out_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "paper_id": paper["id"],
+                "pdf_mtime": pdf_path.stat().st_mtime,
+                "figures": [
+                    {
+                        "id": "fig_1",
+                        "label": "Figure 1",
+                        "page": 1,
+                        "bbox": [290.0, 40.0, 560.0, 390.0],
+                        "page_width": 612.0,
+                        "page_height": 792.0,
+                        "caption": "Figure 1: stale",
+                        "filename": "fig_1.png",
+                        "width": 10,
+                        "height": 10,
+                        "url": f"/api/papers/{paper['id']}/figures/fig_1",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with client:
+        # Direct image endpoint must detect legacy manifest and transparently re-extract
+        r_img = client.get(f"/api/papers/{paper['id']}/figures/fig_1")
+        assert r_img.status_code == 200
+        assert r_img.content[:8] == b"\x89PNG\r\n\x1a\n"
+        assert r_img.content != b"STALE_OLD_CROPPED_PNG"
+
+        # Manifest on disk is upgraded with extractor_version >= 2 and clean bbox
+        refreshed_manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert refreshed_manifest.get("extractor_version", 0) >= 2
+        fig1_meta = next(f for f in refreshed_manifest["figures"] if f["id"] == "fig_1")
+        assert fig1_meta["bbox"][1] > 206.0

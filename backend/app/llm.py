@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import ssl
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -230,9 +231,27 @@ class LLMClient:
                 code="timeout",
                 retryable=True,
             ) from exc
+        except ssl.SSLError as exc:
+            raise LLMServiceError(
+                f"模型接口 HTTPS 证书校验失败：{exc}",
+                code="ssl_error",
+                retryable=False,
+            ) from exc
         except httpx.HTTPError as exc:
             raise LLMServiceError(
                 f"无法连接到模型接口：{exc}",
+                code="connection_error",
+                retryable=True,
+            ) from exc
+        except UnicodeEncodeError as exc:
+            raise LLMServiceError(
+                "请求内容包含无法编码的异常字符，请重新上传或重试",
+                code="encoding_error",
+                retryable=False,
+            ) from exc
+        except OSError as exc:
+            raise LLMServiceError(
+                f"请求模型接口发生网络错误：{exc}",
                 code="connection_error",
                 retryable=True,
             ) from exc

@@ -12,8 +12,8 @@
     "build:mac": "bash ./scripts/build-mac.sh"
   },
   "devDependencies": {
-    "electron": "^35.1.5",
-    "electron-builder": "^25.1.8"
+    "electron": "^45.8.3",
+    "electron-builder": "^26.18.0"
   },
   "build": {
     "appId": "com.paperreader.desktop",

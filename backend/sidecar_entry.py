@@ -3,6 +3,22 @@ from __future__ import annotations
 import multiprocessing
 import os
 
+
+def _configure_tls_ca_bundle() -> None:
+    """Ensure frozen PyInstaller runtime always resolves certifi CA bundle for HTTPS."""
+    try:
+        import certifi
+
+        ca_path = certifi.where()
+        if ca_path and os.path.isfile(ca_path):
+            os.environ.setdefault("SSL_CERT_FILE", ca_path)
+            os.environ.setdefault("REQUESTS_CA_BUNDLE", ca_path)
+    except Exception:
+        pass
+
+
+_configure_tls_ca_bundle()
+
 import uvicorn
 
 from app.main import app

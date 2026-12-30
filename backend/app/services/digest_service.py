@@ -12,7 +12,11 @@ from app.config import Settings
 from app.db import Database, serialize_paper_row, utc_now_iso
 from app.llm import LLMClient, LLMServiceError
 from app.services.figure_extract import extract_core_figures, figures_cache_dir
-from app.services.pdf_service import digest_cache_path, extract_and_cache_pages
+from app.services.pdf_service import (
+    digest_cache_path,
+    extract_and_cache_pages,
+    sanitize_utf8_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -661,7 +665,7 @@ def _write_digest_cache_atomic(cache_file: Path, payload: dict[str, Any]) -> Non
     cache_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = cache_file.with_suffix(".json.tmp")
     tmp_path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
+        sanitize_utf8_text(json.dumps(payload, ensure_ascii=False, indent=2)),
         encoding="utf-8",
     )
     os.replace(tmp_path, cache_file)

@@ -5,8 +5,8 @@
 ## 架构说明
 
 - **同源零 CORS**：Electron 主进程启动时动态申请 `127.0.0.1` 空闲端口，启动本地 `paperreader-backend` 并传入 `PAPERREADER_STATIC_DIR` 托管打包后的前端 `frontend/dist`。窗口加载 `http://127.0.0.1:<port>/`，`HttpOnly` Cookie、`pdf.js` Worker、论文插图与 `/api/*` 均天然同源。
-- **用户数据目录**：macOS 默认保存在 `~/Library/Application Support/PaperReader/data`（包含 `paperreader.db`、`pdfs/`、`cache/`、`exports/`、`llm_settings.json`、`profile.json`、`profile_sessions.json`、`recommender_config.json`）。
-- **日志目录**：后端 sidecar 运行日志位于 `~/Library/Application Support/PaperReader/logs/sidecar.log`。
+- **用户数据目录**：macOS 默认保存在 `~/Library/Application Support/paperreader-desktop/data`（包含 `paperreader.db`、`pdfs/`、`cache/`、`exports/`、`llm_settings.json`、`profile.json`、`profile_sessions.json`、`recommender_config.json`）。
+- **日志目录**：后端 sidecar 运行日志位于 `~/Library/Application Support/paperreader-desktop/logs/backend.log`（自动滚动截断至 2MB，不记录明文 API Key）。
 - **零污染 Web / 线上部署**：后端仅在设置 `PAPERREADER_STATIC_DIR` 环境变量且目录存在时启用静态资源托管，默认 Web / 线上行为完全不变。
 
 ## 本地开发运行

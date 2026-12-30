@@ -12,7 +12,18 @@ datas = [
 binaries = []
 hiddenimports = []
 
-for pkg in ("pymupdf", "uvicorn", "fastapi", "starlette", "pydantic", "httpx", "httpcore", "anyio", "pypdf"):
+for pkg in (
+    "certifi",
+    "pymupdf",
+    "uvicorn",
+    "fastapi",
+    "starlette",
+    "pydantic",
+    "httpx",
+    "httpcore",
+    "anyio",
+    "pypdf",
+):
     pkg_datas, pkg_binaries, pkg_hidden = collect_all(pkg)
     datas += pkg_datas
     binaries += pkg_binaries

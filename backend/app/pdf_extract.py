@@ -9,6 +9,8 @@ from pypdf import PdfReader
 
 from app.identifiers import extract_arxiv_id, extract_doi
 
+_INVALID_UTF8_CHAR_RE = re.compile(r"[\ud800-\udfff\x00]")
+
 _NOISE_LINE_PATTERNS = (
     re.compile(r"^arxiv:", re.IGNORECASE),
     re.compile(r"^preprint", re.IGNORECASE),
@@ -32,7 +34,7 @@ class PdfMetadataHint:
 def _clean_title(candidate: str | None) -> str | None:
     if not candidate:
         return None
-    cleaned = " ".join(candidate.split()).strip()
+    cleaned = " ".join(_INVALID_UTF8_CHAR_RE.sub("", candidate).split()).strip()
     if len(cleaned) < 4:
         return None
     if cleaned.lower().endswith(".pdf"):
@@ -75,7 +77,7 @@ def extract_pdf_hints(pdf_bytes: bytes, *, filename: str | None = None) -> PdfMe
 
         extracted_pages: list[str] = []
         for page in reader.pages[:2]:
-            page_text = page.extract_text() or ""
+            page_text = _INVALID_UTF8_CHAR_RE.sub("", page.extract_text() or "")
             if page_text:
                 extracted_pages.append(page_text)
         first_page_text = "\n".join(extracted_pages)

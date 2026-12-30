@@ -11,6 +11,7 @@ const HEALTH_POLL_INTERVAL_MS = 150;
 const HEALTH_TIMEOUT_MS = 30000;
 const SIDECAR_KILL_TIMEOUT_MS = 1500;
 const MAX_LOG_LINES = 80;
+const MAX_BACKEND_LOG_BYTES = 2 * 1024 * 1024; // 2 MB rolling cap
 
 let mainWindow = null;
 let sidecarProcess = null;
@@ -174,6 +175,60 @@ function resolveSidecarLaunchConfig() {
   };
 }
 
+function createRollingLogWriter(logFilePath, maxBytes = MAX_BACKEND_LOG_BYTES) {
+  let stream = null;
+  let writtenBytes = 0;
+
+  try {
+    fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
+    if (fs.existsSync(logFilePath)) {
+      const stat = fs.statSync(logFilePath);
+      if (stat.size >= maxBytes) {
+        const rotatedPath = `${logFilePath}.1`;
+        try {
+          fs.renameSync(logFilePath, rotatedPath);
+        } catch {
+          fs.truncateSync(logFilePath, 0);
+        }
+        writtenBytes = 0;
+      } else {
+        writtenBytes = stat.size;
+      }
+    }
+    stream = fs.createWriteStream(logFilePath, { flags: "a" });
+    const header = `\n=== PaperReader sidecar started at ${new Date().toISOString()} ===\n`;
+    stream.write(header);
+    writtenBytes += Buffer.byteLength(header);
+  } catch {
+    stream = null;
+  }
+
+  return {
+    write(chunk) {
+      if (!stream || stream.destroyed) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      if (writtenBytes + buf.length > maxBytes) {
+        try {
+          stream.end();
+          const rotatedPath = `${logFilePath}.1`;
+          fs.renameSync(logFilePath, rotatedPath);
+          stream = fs.createWriteStream(logFilePath, { flags: "w" });
+          writtenBytes = 0;
+        } catch {
+          return;
+        }
+      }
+      stream.write(buf);
+      writtenBytes += buf.length;
+    },
+    end() {
+      if (stream && !stream.destroyed) {
+        stream.end();
+      }
+    },
+  };
+}
+
 function startSidecar({ port, dataDir, logFilePath }) {
   const launch = resolveSidecarLaunchConfig();
 
@@ -187,13 +242,7 @@ function startSidecar({ port, dataDir, logFilePath }) {
   sidecarLogs = [];
   sidecarExitInfo = null;
 
-  let logStream = null;
-  try {
-    fs.mkdirSync(path.dirname(logFilePath), { recursive: true });
-    logStream = fs.createWriteStream(logFilePath, { flags: "w" });
-  } catch {
-    logStream = null;
-  }
+  const logWriter = createRollingLogWriter(logFilePath);
 
   const env = {
     ...process.env,
@@ -214,9 +263,7 @@ function startSidecar({ port, dataDir, logFilePath }) {
 
   const onChunk = (prefix) => (chunk) => {
     pushLogChunk(prefix, chunk);
-    if (logStream && !logStream.destroyed) {
-      logStream.write(chunk);
-    }
+    logWriter.write(chunk);
   };
 
   child.stdout?.on("data", onChunk(""));
@@ -228,9 +275,7 @@ function startSidecar({ port, dataDir, logFilePath }) {
   });
 
   child.on("exit", (code, signal) => {
-    if (logStream && !logStream.destroyed) {
-      logStream.end();
-    }
+    logWriter.end();
     sidecarExitInfo = { code, signal };
     if (sidecarProcess === child) {
       sidecarProcess = null;
@@ -409,7 +454,7 @@ async function bootstrap() {
   }
 
   const dataDir = path.join(app.getPath("userData"), "data");
-  const logFilePath = path.join(app.getPath("userData"), "logs", "sidecar.log");
+  const logFilePath = path.join(app.getPath("userData"), "logs", "backend.log");
   fs.mkdirSync(dataDir, { recursive: true });
 
   const port = await findFreePort();

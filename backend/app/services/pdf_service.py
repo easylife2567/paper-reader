@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from io import BytesIO
@@ -15,6 +16,7 @@ from app.db import Database, serialize_paper_row
 
 _MULTISPACE_RE = re.compile(r"[ \t]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+_INVALID_UTF8_CHAR_RE = re.compile(r"[\ud800-\udfff\x00]")
 _CHUNK_TARGET_CHARS = 750
 _CHUNK_MAX_CHARS = 1000
 _SNIPPET_MAX_CHARS = 220
@@ -24,10 +26,17 @@ class PDFDownloadError(RuntimeError):
     """Raised when downloading or validating a remote PDF fails."""
 
 
+def sanitize_utf8_text(raw: str | None) -> str:
+    """Strip lone UTF-16 surrogates (e.g. from broken PDF math CMap) and NUL bytes."""
+    if not raw:
+        return ""
+    return _INVALID_UTF8_CHAR_RE.sub("", raw)
+
+
 def _clean_page_text(raw: str) -> str:
     if not raw:
         return ""
-    text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    text = sanitize_utf8_text(raw).replace("\r\n", "\n").replace("\r", "\n")
     lines = [_MULTISPACE_RE.sub(" ", line).strip() for line in text.split("\n")]
     joined = "\n".join(lines)
     joined = _MULTI_NEWLINE_RE.sub("\n\n", joined)
@@ -190,7 +199,12 @@ def extract_and_cache_pages(
         "pages": pages,
         "chunks": chunks,
     }
-    cache_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_file = cache_file.with_suffix(".json.tmp")
+    tmp_file.write_text(
+        sanitize_utf8_text(json.dumps(payload, ensure_ascii=False, indent=2)),
+        encoding="utf-8",
+    )
+    os.replace(tmp_file, cache_file)
     return payload
 
 

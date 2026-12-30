@@ -11,6 +11,7 @@ import pymupdf
 
 from app.config import Settings
 from app.db import Database, serialize_paper_row
+from app.services.pdf_service import sanitize_utf8_text
 
 _FIGURE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _CAPTION_STRONG_RE = re.compile(
@@ -101,7 +102,7 @@ def invalidate_figures_cache(cache_dir: Path, paper_id: str) -> None:
 
 
 def _clean_block_text(raw: str) -> str:
-    text = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = sanitize_utf8_text(raw).replace("\r\n", "\n").replace("\r", "\n")
     text = re.sub(r"-\n([a-z])", r"\1", text)
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
     return " ".join(line for line in lines if line).strip()

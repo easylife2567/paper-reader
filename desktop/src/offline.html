@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PaperReader - 暂时无法连接</title>
+    <style>
+      :root {
+        color-scheme: light;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background-color: #faf9f6;
+        color: #1b1a18;
+        font-family:
+          -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .wrap {
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 32px;
+      }
+
+      .card {
+        width: 100%;
+        max-width: 440px;
+        background: #ffffff;
+        border: 1px solid #e7e3d8;
+        border-radius: 18px;
+        padding: 36px 32px;
+        box-shadow: 0 10px 30px rgba(27, 26, 24, 0.05);
+        text-align: center;
+      }
+
+      .mark {
+        width: 56px;
+        height: 56px;
+        margin: 0 auto 18px;
+        border-radius: 14px;
+        background: #faf9f6;
+        border: 1px solid #e7e3d8;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-family: "Iowan Old Style", "Charter", "Georgia", serif;
+        font-size: 30px;
+        font-weight: 600;
+        color: #1b1a18;
+      }
+
+      h1 {
+        margin: 0 0 10px;
+        font-family: "Iowan Old Style", "Charter", "Georgia", serif;
+        font-size: 22px;
+        font-weight: 600;
+        color: #1b1a18;
+      }
+
+      .desc {
+        margin: 0 0 16px;
+        font-size: 14px;
+        line-height: 1.65;
+        color: #5c574f;
+      }
+
+      .detail {
+        margin: 0 0 24px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        background: #faf9f6;
+        border: 1px solid #ece8de;
+        font-size: 12px;
+        line-height: 1.5;
+        color: #7c756a;
+        word-break: break-all;
+      }
+
+      .actions {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 10px;
+      }
+
+      button {
+        appearance: none;
+        border: none;
+        border-radius: 10px;
+        background: #1b1a18;
+        color: #faf9f6;
+        font-size: 14px;
+        font-weight: 500;
+        padding: 10px 24px;
+        cursor: pointer;
+        transition: background-color 0.15s ease, transform 0.1s ease;
+      }
+
+      button:hover {
+        background: #35322d;
+      }
+
+      button:active {
+        transform: scale(0.98);
+      }
+
+      .hint {
+        font-size: 12px;
+        color: #8c8579;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <section class="card">
+        <div class="mark" aria-hidden="true">P</div>
+        <h1>暂时无法连接到 PaperReader</h1>
+        <p class="desc">
+          请检查网络连接、代理设置或稍后再试。网络恢复后即可继续同步你的文献库与精读进度。
+        </p>
+        <p class="detail" id="detail">目标地址：https://paper.zrjcuc.xyz/</p>
+        <div class="actions">
+          <button type="button" id="retry-btn">重试连接</button>
+          <span class="hint">也可以按 ⌘R 刷新重连</span>
+        </div>
+      </section>
+    </main>
+    <script>
+      const params = new URLSearchParams(window.location.search);
+      const target = params.get("target") || "https://paper.zrjcuc.xyz/";
+      const reason = params.get("reason") || "";
+      const detailEl = document.getElementById("detail");
+      detailEl.textContent = reason
+        ? `${target}\n错误详情：${reason}`
+        : `目标地址：${target}`;
+      detailEl.style.whiteSpace = "pre-line";
+
+      function retry() {
+        window.location.href = target;
+      }
+
+      document.getElementById("retry-btn").addEventListener("click", retry);
+      window.addEventListener("keydown", (event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "r") {
+          event.preventDefault();
+          retry();
+        }
+      });
+    </script>
+  </body>
+</html>

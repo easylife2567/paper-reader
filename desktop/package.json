@@ -1,7 +1,7 @@
 {
   "name": "paperreader-desktop",
   "version": "0.1.0",
-  "description": "PaperReader macOS desktop application (Electron + bundled FastAPI sidecar)",
+  "description": "PaperReader macOS desktop shell (Electron client for paper.zrjcuc.xyz)",
   "author": "PaperReader",
   "private": true,
   "main": "src/main.js",
@@ -26,16 +26,6 @@
     "files": [
       "src/**/*",
       "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "build/sidecar/paperreader-backend",
-        "to": "backend"
-      },
-      {
-        "from": "../frontend/dist",
-        "to": "frontend"
-      }
     ],
     "mac": {
       "category": "public.app-category.education",

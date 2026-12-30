@@ -1,25 +1,28 @@
 # PaperReader macOS Desktop
 
-基于 Electron + 自包含 FastAPI / PyMuPDF sidecar（PyInstaller `onedir`）构建的 macOS 离线桌面端安装包。
+基于 Electron 45（内置现代 Chromium，原生支持 `pdf.js` ES2025 API）构建的轻量 macOS 桌面端，默认直连线上服务 `https://paper.zrjcuc.xyz/`。
 
-## 架构说明
+## 为什么采用轻量直连模式
 
-- **同源零 CORS**：Electron 主进程启动时动态申请 `127.0.0.1` 空闲端口，启动本地 `paperreader-backend` 并传入 `PAPERREADER_STATIC_DIR` 托管打包后的前端 `frontend/dist`。窗口加载 `http://127.0.0.1:<port>/`，`HttpOnly` Cookie、`pdf.js` Worker、论文插图与 `/api/*` 均天然同源。
-- **用户数据目录**：macOS 默认保存在 `~/Library/Application Support/paperreader-desktop/data`（包含 `paperreader.db`、`pdfs/`、`cache/`、`exports/`、`llm_settings.json`、`profile.json`、`profile_sessions.json`、`recommender_config.json`）。
-- **日志目录**：后端 sidecar 运行日志位于 `~/Library/Application Support/paperreader-desktop/logs/backend.log`（自动滚动截断至 2MB，不记录明文 API Key）。
-- **零污染 Web / 线上部署**：后端仅在设置 `PAPERREADER_STATIC_DIR` 环境变量且目录存在时启用静态资源托管，默认 Web / 线上行为完全不变。
+- **免手动更新**：线上前端与后端发布更新后，重新打开或按 `⌘R` 刷新桌面端即可立即生效，无需重复下载覆盖 `.dmg`。
+- **多端数据统一**：桌面端与浏览器访问同一套线上文献库、精读缓存与账号会话，无需导入导出或手工同步。
+- **体积更轻、启动更快**：不再内置本地 Python / PyInstaller sidecar，会话 Cookie 持久化于 `~/Library/Application Support/paperreader-desktop`。
+- **断网兜底**：网络异常或服务暂不可达时，展示暖白纸感离线提示页并支持一键重试 / `⌘R` 重连。
+- **外链隔离**：仅同源页面（默认 `https://paper.zrjcuc.xyz`）在主窗口打开，其余 `http(s)` 外部链接自动交由系统默认浏览器打开。
+
+> 注：仓库中仍保留 `backend/sidecar_entry.py`、`backend/paperreader-backend.spec` 及后端 `PAPERREADER_DATA_DIR` / `PAPERREADER_STATIC_DIR` 能力，作为后续可选的纯离线打包支持。
 
 ## 本地开发运行
 
 ```bash
-# 方式 1：连接已启动的前端开发服务器（如 scripts/dev.sh）
 cd desktop
 npm install
-PAPERREADER_DEV_URL=http://127.0.0.1:5173 npm start
 
-# 方式 2：使用本地 backend/.venv + frontend/dist 直接启动
-cd frontend && npm run build
-cd ../desktop && npm install && npm start
+# 默认直连 https://paper.zrjcuc.xyz/
+npm start
+
+# 覆盖目标地址（例如连接本地开发服务）
+PAPERREADER_REMOTE_URL=http://127.0.0.1:5173 npm start
 ```
 
 ## 一键打包 macOS `.app` / `.dmg`
@@ -36,20 +39,15 @@ npm run build:mac
 > npm run build:mac
 > ```
 
-该脚本会自动完成：
-1. 构建 `frontend/dist`；
-2. 在独立打包虚拟环境 `backend/.venv-build` 中通过 PyInstaller (`onedir`) 打包 `paperreader-backend`；
-3. 对冻结态 `paperreader-backend` 执行本地冒烟测试（`/api/health`、`/api/auth/status`、`/api/settings/venues`、`/`、`/tree`）；
-4. 生成应用图标 `desktop/build/icon.png` 与 `desktop/build/icon.icns`（如缺失）；
-5. 调用 `electron-builder --mac` 生成当前架构的 `.app` 与 `.dmg` 至 `desktop/release/`。
+构建完成后产物位于 `desktop/release/`：
+- `desktop/release/mac-arm64/PaperReader.app`
+- `desktop/release/PaperReader-0.1.0-arm64.dmg`
 
-## 首次打开 Gatekeeper 本地处理
+## 安装 / 覆盖更新与 Gatekeeper 处理
 
-本地构建默认采用未签名/ad-hoc 签名（`identity: null`），首次双击打开若 macOS 提示“无法验证开发者”或“已损坏”：
-
-1. 将 `.dmg` 中的 `PaperReader.app` 拖入 `/Applications`；
-2. 方式 A：在访达中 **右键点击 `PaperReader.app` → 打开 → 仍要打开**；
-3. 方式 B：在终端执行移除隔离属性命令后正常双击打开：
+1. 如已运行旧版 `PaperReader.app`，先按 `⌘Q` 完全退出；
+2. 打开 `PaperReader-0.1.0-arm64.dmg`，将 `PaperReader.app` 拖入 `/Applications` 覆盖安装；
+3. 本地构建默认未配 Apple 开发者证书（`identity: null`），首次打开如遇 macOS 安全拦截，请 **右键点击 `PaperReader.app` → 打开 → 仍要打开**，或在终端执行：
 
 ```bash
 xattr -cr /Applications/PaperReader.app

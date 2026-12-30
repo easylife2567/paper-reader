@@ -14,7 +14,7 @@ from app.db import (
     upsert_paper,
     utc_now_iso,
 )
-from app.identifiers import parse_identifier
+from app.identifiers import is_dedupable_title_key, normalize_title_key, parse_identifier
 from app.pdf_extract import extract_pdf_hints
 from app.recommender_config import RecommenderConfigStore
 from app.venues import load_venue_config, resolve_venue_tier
@@ -107,12 +107,14 @@ async def import_seed_paper(
         if not pdf_bytes:
             raise LookupError("未能从 OpenAlex 或 arXiv 找到该论文，请检查输入的 arXiv ID / DOI")
         fallback_title = hint_title or (Path(pdf_filename).stem if pdf_filename else "未命名种子论文")
+        fallback_venue = (pdf_hint.venue if pdf_hint else None) or ("arXiv" if arxiv_id else None)
+        fallback_year = pdf_hint.year if pdf_hint else None
         seed_record: dict[str, Any] = {
             "title": fallback_title,
             "authors": [],
-            "year": None,
-            "venue": "arXiv" if arxiv_id else None,
-            "venue_tier": resolve_venue_tier("arXiv" if arxiv_id else None, config=venue_config),
+            "year": fallback_year,
+            "venue": fallback_venue,
+            "venue_tier": resolve_venue_tier(fallback_venue, config=venue_config),
             "abstract": None,
             "arxiv_id": arxiv_id,
             "doi": doi,
@@ -128,6 +130,15 @@ async def import_seed_paper(
             role_tag="seed",
             venue_config=venue_config,
         )
+        if not seed_record.get("venue") and pdf_hint and pdf_hint.venue:
+            seed_record["venue"] = pdf_hint.venue
+            seed_record["venue_tier"] = resolve_venue_tier(
+                pdf_hint.venue,
+                external_seed.source_metrics,
+                config=venue_config,
+            )
+        if seed_record.get("year") is None and pdf_hint and pdf_hint.year:
+            seed_record["year"] = pdf_hint.year
         if not seed_record.get("arxiv_id") and arxiv_id:
             seed_record["arxiv_id"] = arxiv_id
         if not seed_record.get("doi") and doi:
@@ -205,8 +216,12 @@ async def import_seed_paper(
         except AcademicAPIError as exc:
             warnings.append(f"往后被引文献拉取失败：{exc}")
 
+        seed_title_key = normalize_title_key(seed_paper.get("title"))
         with db.connection() as conn:
             for ref in backward_ext:
+                ref_key = normalize_title_key(ref.title)
+                if is_dedupable_title_key(seed_title_key) and ref_key == seed_title_key:
+                    continue
                 is_survey = _is_survey_title(ref.title)
                 rel = "survey" if is_survey else "backward_prereq"
                 ref_row = upsert_paper(
@@ -217,6 +232,8 @@ async def import_seed_paper(
                         venue_config=venue_config,
                     ),
                 )
+                if ref_row["id"] == paper_id:
+                    continue
                 upsert_citation_edge(
                     conn,
                     source_paper_id=paper_id,
@@ -226,10 +243,15 @@ async def import_seed_paper(
                 )
 
             for cit in forward_ext:
+                cit_key = normalize_title_key(cit.title)
+                if is_dedupable_title_key(seed_title_key) and cit_key == seed_title_key:
+                    continue
                 cit_row = upsert_paper(
                     conn,
                     _external_to_record(cit, role_tag="followup", venue_config=venue_config),
                 )
+                if cit_row["id"] == paper_id:
+                    continue
                 upsert_citation_edge(
                     conn,
                     source_paper_id=paper_id,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Literal
 
@@ -25,6 +26,21 @@ _DOI_RE = re.compile(
 )
 
 _TRAILING_PUNCT = ".,;)]}>\"'"
+_TITLE_NON_ALNUM_RE = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
+MIN_TITLE_DEDUP_LEN = 12
+
+
+def normalize_title_key(title: str | None) -> str:
+    """Normalize a paper title for punctuation/case/whitespace-insensitive dedup."""
+    if not title:
+        return ""
+    normalized = unicodedata.normalize("NFKC", title).lower()
+    cleaned = _TITLE_NON_ALNUM_RE.sub(" ", normalized)
+    return " ".join(cleaned.split())
+
+
+def is_dedupable_title_key(title_key: str) -> bool:
+    return len(title_key) >= MIN_TITLE_DEDUP_LEN
 
 
 @dataclass(frozen=True)

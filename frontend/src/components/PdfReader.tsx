@@ -15,7 +15,7 @@ import {
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 
 import { SelectionPopover } from "./SelectionPopover";
-import type { PdfHighlightTarget, ReadingStatus } from "../types/api";
+import type { PdfHighlightTarget } from "../types/api";
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -25,9 +25,7 @@ interface PdfReaderProps {
   initialPage: number;
   jumpRequest: { page: number; seq: number } | null;
   highlightTarget?: PdfHighlightTarget | null;
-  readingStatus: ReadingStatus;
   onPageChange: (page: number) => void;
-  onMarkStatus: (status: ReadingStatus) => void;
   onTranslateSelection: (text: string) => void;
   onAskSelection: (text: string) => void;
   onExpandSelection: (text: string) => void;
@@ -239,9 +237,7 @@ export function PdfReader({
   initialPage,
   jumpRequest,
   highlightTarget = null,
-  readingStatus,
   onPageChange,
-  onMarkStatus,
   onTranslateSelection,
   onAskSelection,
   onExpandSelection,
@@ -542,8 +538,6 @@ export function PdfReader({
     });
   };
 
-  const isCompleted = readingStatus === "mastered" || readingStatus === "skimmed";
-
   return (
     <div className="flex flex-col h-full min-h-0 bg-[#F3F1EC] relative">
       <div
@@ -592,7 +586,7 @@ export function PdfReader({
       />
 
       {/* Quiet minimal bottom bar */}
-      <div className="h-10 shrink-0 bg-[#FAF9F6] border-t border-[#E6E2DA] px-4 flex items-center justify-between text-[12.5px] text-[#6E6A63] select-none">
+      <div className="h-10 shrink-0 bg-[#FAF9F6] border-t border-[#E6E2DA] px-4 flex items-center text-[12.5px] text-[#6E6A63] select-none">
         <div className="flex items-center gap-3">
           <form onSubmit={handlePageSubmit} className="flex items-center gap-1.5 tabular-nums">
             <span className="text-[#8C877E]">p.</span>
@@ -633,34 +627,6 @@ export function PdfReader({
               +
             </button>
           </div>
-        </div>
-
-        {/* Quiet completion settlement strip */}
-        <div className="flex items-center gap-2.5 text-[12px]">
-          {!isCompleted ? (
-            <>
-              <span className="text-[#9B968D] hidden sm:inline">读完了？</span>
-              <button
-                type="button"
-                onClick={() => onMarkStatus("skimmed")}
-                className="text-[#6E6A63] hover:text-[#1B1A18] transition-colors"
-              >
-                标为略读
-              </button>
-              <span className="text-[#D6D2C9]">·</span>
-              <button
-                type="button"
-                onClick={() => onMarkStatus("mastered")}
-                className="text-[#1B1A18] hover:underline underline-offset-4 decoration-[#B8B2A7] transition-colors"
-              >
-                标为精读
-              </button>
-            </>
-          ) : (
-            <span className="text-[#9B968D]">
-              {readingStatus === "mastered" ? "已精读 · 文献树已同步" : "已略读 · 文献树已同步"}
-            </span>
-          )}
         </div>
       </div>
     </div>

@@ -8,7 +8,12 @@ from urllib.parse import quote
 
 import httpx
 
-from app.identifiers import extract_arxiv_id, extract_doi
+from app.identifiers import (
+    extract_arxiv_id,
+    extract_doi,
+    is_dedupable_title_key,
+    normalize_title_key,
+)
 
 OPENALEX_BASE = "https://api.openalex.org"
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
@@ -62,18 +67,45 @@ def reconstruct_abstract(inverted_index: dict[str, list[int]] | None) -> str | N
 
 
 def _normalize_title_tokens(title: str) -> set[str]:
-    tokens = re.findall(r"[a-z0-9]+", title.lower())
+    tokens = re.findall(r"[a-z0-9]+", normalize_title_key(title))
     return {tok for tok in tokens if len(tok) > 1}
 
 
-def _titles_match(a: str, b: str) -> bool:
+def _sanitize_title_query(title: str) -> str:
+    cleaned = " ".join(title.split()).strip()
+    # Replace colons/quotes/brackets/slashes so OpenAlex & arXiv query parsers don't misread field operators
+    sanitized = re.sub(r"[:;\"'()\[\]{}|/\\]+", " ", cleaned)
+    return " ".join(sanitized.split()).strip()
+
+
+def _title_match_score(a: str, b: str) -> float:
+    ka = normalize_title_key(a)
+    kb = normalize_title_key(b)
+    if not ka or not kb:
+        return 0.0
+    if ka == kb:
+        return 1.0
+    compact_a = ka.replace(" ", "")
+    compact_b = kb.replace(" ", "")
+    if is_dedupable_title_key(compact_a) and compact_a == compact_b:
+        return 0.99
+
     ta = _normalize_title_tokens(a)
     tb = _normalize_title_tokens(b)
     if not ta or not tb:
-        return False
+        return 0.0
     overlap = len(ta & tb)
     jaccard = overlap / len(ta | tb)
-    return jaccard >= 0.75
+    if jaccard >= 0.72:
+        return jaccard
+    min_len = min(len(ta), len(tb))
+    if min_len >= 5 and (overlap / min_len) >= 0.9 and jaccard >= 0.68:
+        return jaccard
+    return 0.0
+
+
+def _titles_match(a: str, b: str) -> bool:
+    return _title_match_score(a, b) > 0.0
 
 
 def parse_openalex_work(work: dict[str, Any]) -> ExternalPaper | None:
@@ -296,16 +328,59 @@ class AcademicClient:
 
     async def search_openalex_by_title(self, title: str) -> ExternalPaper | None:
         cleaned = " ".join(title.split()).strip()
-        if len(cleaned) < 6:
+        query = _sanitize_title_query(cleaned)
+        if len(query) < 6:
             return None
         data = await self._get_json(
             f"{OPENALEX_BASE}/works",
-            params=self._openalex_params({"search": cleaned, "per-page": 3}),
+            params=self._openalex_params({"search": query, "per-page": 5}),
         )
+        best_paper: ExternalPaper | None = None
+        best_score = 0.0
         for item in (data or {}).get("results") or []:
             parsed = parse_openalex_work(item)
-            if parsed and _titles_match(cleaned, parsed.title):
-                return parsed
+            if not parsed:
+                continue
+            score = _title_match_score(cleaned, parsed.title)
+            if score > best_score:
+                best_score = score
+                best_paper = parsed
+        return best_paper
+
+    async def search_arxiv_by_title(self, title: str) -> ExternalPaper | None:
+        cleaned = " ".join(title.split()).strip()
+        query = _sanitize_title_query(cleaned)
+        if len(query) < 6:
+            return None
+
+        for search_expr in (f'ti:"{query}"', f"all:{query}"):
+            try:
+                async with self._build_client() as client:
+                    resp = await client.get(
+                        ARXIV_API_URL,
+                        params={
+                            "search_query": search_expr,
+                            "start": 0,
+                            "max_results": 5,
+                            "sortBy": "relevance",
+                            "sortOrder": "descending",
+                        },
+                    )
+            except httpx.HTTPError as exc:
+                raise AcademicAPIError(f"Network error calling arXiv search API: {exc}") from exc
+
+            if resp.status_code >= 400:
+                raise AcademicAPIError(f"arXiv search API returned HTTP {resp.status_code}")
+
+            best_paper: ExternalPaper | None = None
+            best_score = 0.0
+            for entry in parse_arxiv_atom_entries(resp.text):
+                score = _title_match_score(cleaned, entry.title)
+                if score > best_score:
+                    best_score = score
+                    best_paper = entry
+            if best_paper is not None:
+                return best_paper
         return None
 
     async def resolve_paper(
@@ -347,7 +422,32 @@ class AcademicClient:
                     oa_paper = None
 
         if oa_paper is None and title and not arxiv_paper:
-            oa_paper = await self.search_openalex_by_title(title)
+            first_error: AcademicAPIError | None = None
+            try:
+                oa_paper = await self.search_openalex_by_title(title)
+            except AcademicAPIError as exc:
+                first_error = exc
+
+            if oa_paper is None:
+                try:
+                    arxiv_paper = await self.search_arxiv_by_title(title)
+                except AcademicAPIError:
+                    if first_error is not None:
+                        raise first_error
+                    raise
+                if arxiv_paper is not None:
+                    if arxiv_paper.doi:
+                        try:
+                            oa_paper = await self.fetch_openalex_by_doi(arxiv_paper.doi)
+                        except AcademicAPIError:
+                            oa_paper = None
+                    if oa_paper is None and arxiv_paper.arxiv_id:
+                        try:
+                            oa_paper = await self.fetch_openalex_by_arxiv(arxiv_paper.arxiv_id)
+                        except AcademicAPIError:
+                            oa_paper = None
+                elif first_error is not None:
+                    raise first_error
 
         if oa_paper and arxiv_paper:
             return ExternalPaper(
@@ -400,78 +500,6 @@ class AcademicClient:
             if len(results) >= limit:
                 break
         return results
-
-    async def search_openalex_works(
-        self,
-        query: str,
-        *,
-        limit: int = 8,
-        from_year: int | None = None,
-        to_year: int | None = None,
-        sort: str | None = None,
-    ) -> list[ExternalPaper]:
-        cleaned = " ".join(query.split()).strip()
-        if not cleaned or limit <= 0:
-            return []
-
-        extra: dict[str, Any] = {
-            "search": cleaned,
-            "per-page": min(limit, 25),
-        }
-        filters: list[str] = []
-        if from_year is not None:
-            filters.append(f"from_publication_date:{from_year}-01-01")
-        if to_year is not None:
-            filters.append(f"to_publication_date:{to_year}-12-31")
-        if filters:
-            extra["filter"] = ",".join(filters)
-        if sort:
-            extra["sort"] = sort
-
-        data = await self._get_json(
-            f"{OPENALEX_BASE}/works",
-            params=self._openalex_params(extra),
-        )
-        results: list[ExternalPaper] = []
-        for item in (data or {}).get("results") or []:
-            parsed = parse_openalex_work(item)
-            if parsed:
-                results.append(parsed)
-            if len(results) >= limit:
-                break
-        return results
-
-    async def search_arxiv(
-        self,
-        query: str,
-        *,
-        limit: int = 5,
-        sort_by: str = "submittedDate",
-        sort_order: str = "descending",
-    ) -> list[ExternalPaper]:
-        cleaned = " ".join(query.split()).strip()
-        if not cleaned or limit <= 0:
-            return []
-
-        try:
-            async with self._build_client() as client:
-                resp = await client.get(
-                    ARXIV_API_URL,
-                    params={
-                        "search_query": f"all:{cleaned}",
-                        "start": 0,
-                        "max_results": min(limit, 20),
-                        "sortBy": sort_by,
-                        "sortOrder": sort_order,
-                    },
-                )
-        except httpx.HTTPError as exc:
-            raise AcademicAPIError(f"Network error calling arXiv search API: {exc}") from exc
-
-        if resp.status_code >= 400:
-            raise AcademicAPIError(f"arXiv search API returned HTTP {resp.status_code}")
-
-        return parse_arxiv_atom_entries(resp.text)[:limit]
 
     async def fetch_citations(
         self,

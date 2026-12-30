@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from app.identifiers import is_dedupable_title_key, normalize_title_key
+
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -245,6 +247,7 @@ def find_existing_paper(
     openalex_id: str | None = None,
     doi: str | None = None,
     arxiv_id: str | None = None,
+    title: str | None = None,
 ) -> sqlite3.Row | None:
     if openalex_id:
         row = conn.execute("SELECT * FROM papers WHERE openalex_id = ?", (openalex_id,)).fetchone()
@@ -258,7 +261,47 @@ def find_existing_paper(
         row = conn.execute("SELECT * FROM papers WHERE lower(arxiv_id) = lower(?)", (arxiv_id,)).fetchone()
         if row:
             return row
+    title_key = normalize_title_key(title)
+    if is_dedupable_title_key(title_key):
+        rows = conn.execute(
+            "SELECT * FROM papers ORDER BY (pdf_path IS NOT NULL) DESC, created_at ASC"
+        ).fetchall()
+        for row in rows:
+            if normalize_title_key(row["title"]) == title_key:
+                return row
     return None
+
+
+def _safe_unique_field(
+    conn: sqlite3.Connection,
+    *,
+    column: str,
+    candidate: str | None,
+    existing_value: str | None,
+    existing_id: str,
+) -> str | None:
+    if not candidate:
+        return existing_value
+    if existing_value and existing_value.lower() == candidate.lower():
+        return existing_value
+    if column == "openalex_id":
+        clash = conn.execute(
+            "SELECT id FROM papers WHERE openalex_id = ? AND id != ?",
+            (candidate, existing_id),
+        ).fetchone()
+    elif column == "doi":
+        clash = conn.execute(
+            "SELECT id FROM papers WHERE lower(doi) = lower(?) AND id != ?",
+            (candidate, existing_id),
+        ).fetchone()
+    else:
+        clash = conn.execute(
+            "SELECT id FROM papers WHERE lower(arxiv_id) = lower(?) AND id != ?",
+            (candidate, existing_id),
+        ).fetchone()
+    if clash is not None:
+        return existing_value
+    return candidate
 
 
 def upsert_paper(conn: sqlite3.Connection, paper_data: dict[str, Any]) -> dict[str, Any]:
@@ -267,21 +310,48 @@ def upsert_paper(conn: sqlite3.Connection, paper_data: dict[str, Any]) -> dict[s
         openalex_id=paper_data.get("openalex_id"),
         doi=paper_data.get("doi"),
         arxiv_id=paper_data.get("arxiv_id"),
+        title=paper_data.get("title"),
     )
     authors_json = json.dumps(paper_data.get("authors") or [], ensure_ascii=False)
 
     if existing:
         existing_dict = serialize_paper_row(existing)
+        existing_id = existing_dict["id"]
         merged_authors = paper_data.get("authors") or existing_dict["authors"]
         is_seed = 1 if (existing_dict["is_seed"] or paper_data.get("is_seed")) else 0
         citation_count = max(
             int(existing_dict.get("citation_count") or 0),
             int(paper_data.get("citation_count") or 0),
         )
-        venue_tier = (
-            float(paper_data["venue_tier"])
-            if paper_data.get("venue_tier") is not None and float(paper_data["venue_tier"]) > 0
-            else float(existing_dict.get("venue_tier") or 0.0)
+        new_tier = float(paper_data["venue_tier"]) if paper_data.get("venue_tier") is not None else 0.0
+        old_tier = float(existing_dict.get("venue_tier") or 0.0)
+        if paper_data.get("venue") and (not existing_dict.get("venue") or new_tier >= old_tier):
+            merged_venue = paper_data["venue"]
+            venue_tier = new_tier if new_tier > 0 else old_tier
+        else:
+            merged_venue = existing_dict.get("venue") or paper_data.get("venue")
+            venue_tier = max(old_tier, new_tier)
+
+        merged_arxiv = _safe_unique_field(
+            conn,
+            column="arxiv_id",
+            candidate=paper_data.get("arxiv_id"),
+            existing_value=existing_dict.get("arxiv_id"),
+            existing_id=existing_id,
+        )
+        merged_doi = _safe_unique_field(
+            conn,
+            column="doi",
+            candidate=paper_data.get("doi"),
+            existing_value=existing_dict.get("doi"),
+            existing_id=existing_id,
+        )
+        merged_openalex = _safe_unique_field(
+            conn,
+            column="openalex_id",
+            candidate=paper_data.get("openalex_id"),
+            existing_value=existing_dict.get("openalex_id"),
+            existing_id=existing_id,
         )
         conn.execute(
             """
@@ -305,20 +375,20 @@ def upsert_paper(conn: sqlite3.Connection, paper_data: dict[str, Any]) -> dict[s
                 paper_data.get("title") or existing_dict["title"],
                 json.dumps(merged_authors, ensure_ascii=False),
                 paper_data.get("year") if paper_data.get("year") is not None else existing_dict["year"],
-                paper_data.get("venue") or existing_dict["venue"],
+                merged_venue,
                 venue_tier,
                 paper_data.get("abstract") or existing_dict["abstract"],
-                paper_data.get("arxiv_id") or existing_dict["arxiv_id"],
-                paper_data.get("doi") or existing_dict["doi"],
-                paper_data.get("openalex_id") or existing_dict["openalex_id"],
+                merged_arxiv,
+                merged_doi,
+                merged_openalex,
                 paper_data.get("pdf_path") or existing_dict["pdf_path"],
                 citation_count,
                 paper_data.get("role_tag") or existing_dict["role_tag"],
                 is_seed,
-                existing_dict["id"],
+                existing_id,
             ),
         )
-        row = conn.execute("SELECT * FROM papers WHERE id = ?", (existing_dict["id"],)).fetchone()
+        row = conn.execute("SELECT * FROM papers WHERE id = ?", (existing_id,)).fetchone()
         assert row is not None
         return serialize_paper_row(row)
 

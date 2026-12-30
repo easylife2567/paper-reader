@@ -16,15 +16,18 @@ from app.db import (
     upsert_paper,
     utc_now_iso,
 )
+from app.identifiers import is_dedupable_title_key, normalize_title_key
 from app.recommender_config import RecommenderConfigStore
 from app.services.pdf_service import digest_cache_path
 from app.services.recommendation_service import (
     _SURVEY_RE,
+    _collect_identity_sets,
     _collect_local_candidates,
     _enrich_forward_frontier,
     _external_to_paper_record,
     _format_paper_out,
     _load_topic_context,
+    _paper_matches_identity,
     _rank_candidates,
     _serialize_reading_state,
     is_survey_paper,
@@ -234,7 +237,22 @@ def _load_tree_node_sets(conn: sqlite3.Connection, topic_id: str) -> tuple[set[s
     return active_ids, hidden_ids
 
 
+def _load_paper_identities_by_ids(
+    conn: sqlite3.Connection,
+    paper_ids: set[str],
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    if not paper_ids:
+        return set(), set(), set(), set()
+    placeholders = ",".join("?" for _ in paper_ids)
+    rows = conn.execute(
+        f"SELECT id, title, openalex_id, doi, arxiv_id FROM papers WHERE id IN ({placeholders})",
+        tuple(paper_ids),
+    ).fetchall()
+    return _collect_identity_sets(dict(r) for r in rows)
+
+
 def _build_node_expansion_context(
+    conn: sqlite3.Connection,
     base_ctx: dict[str, Any],
     *,
     source_paper_id: str,
@@ -243,9 +261,14 @@ def _build_node_expansion_context(
     """Context tailored for expanding a specific node without hiding already-active tree papers
     during candidate recall (so shared ancestors can still get DAG edges merged)."""
     excluded = set(base_ctx["negative_ids"]) | set(hidden_ids) | {source_paper_id}
+    ex_tkeys, ex_oas, ex_dois, ex_arxivs = _load_paper_identities_by_ids(conn, excluded)
     return {
         **base_ctx,
         "excluded_ids": excluded,
+        "excluded_title_keys": ex_tkeys,
+        "excluded_openalex_ids": ex_oas,
+        "excluded_dois": ex_dois,
+        "excluded_arxiv_ids": ex_arxivs,
     }
 
 
@@ -355,6 +378,7 @@ async def _ensure_external_citations_for_node(
                 warnings.append(f"被引文献补全失败：{exc}")
 
         if backward_ext or forward_ext or not paper.get("openalex_id"):
+            node_tkeys, node_oas, node_dois, node_arxivs = _collect_identity_sets([paper])
             with db.connection() as conn:
                 if not paper.get("openalex_id") and ext_node.openalex_id:
                     try:
@@ -366,6 +390,19 @@ async def _ensure_external_citations_for_node(
                         pass
 
                 for ref in backward_ext:
+                    if _paper_matches_identity(
+                        {
+                            "title": ref.title,
+                            "openalex_id": ref.openalex_id,
+                            "doi": ref.doi,
+                            "arxiv_id": ref.arxiv_id,
+                        },
+                        node_tkeys,
+                        node_oas,
+                        node_dois,
+                        node_arxivs,
+                    ):
+                        continue
                     is_surv = bool(_SURVEY_RE.search(ref.title))
                     rel = "survey" if is_surv else "backward_prereq"
                     ref_row = upsert_paper(
@@ -376,6 +413,8 @@ async def _ensure_external_citations_for_node(
                             venue_config=venue_config,
                         ),
                     )
+                    if ref_row["id"] == paper_id:
+                        continue
                     upsert_citation_edge(
                         conn,
                         source_paper_id=paper_id,
@@ -385,6 +424,19 @@ async def _ensure_external_citations_for_node(
                     )
 
                 for cit in forward_ext:
+                    if _paper_matches_identity(
+                        {
+                            "title": cit.title,
+                            "openalex_id": cit.openalex_id,
+                            "doi": cit.doi,
+                            "arxiv_id": cit.arxiv_id,
+                        },
+                        node_tkeys,
+                        node_oas,
+                        node_dois,
+                        node_arxivs,
+                    ):
+                        continue
                     cit_row = upsert_paper(
                         conn,
                         _external_to_paper_record(
@@ -393,6 +445,8 @@ async def _ensure_external_citations_for_node(
                             venue_config=venue_config,
                         ),
                     )
+                    if cit_row["id"] == paper_id:
+                        continue
                     upsert_citation_edge(
                         conn,
                         source_paper_id=paper_id,
@@ -437,6 +491,7 @@ def _grow_direction_locally(
     source_year = source_paper.get("year")
     active_ids, hidden_ids = _load_tree_node_sets(conn, topic_id)
     node_ctx = _build_node_expansion_context(
+        conn,
         base_ctx,
         source_paper_id=source_id,
         hidden_ids=hidden_ids,
@@ -463,7 +518,8 @@ def _grow_direction_locally(
         now_iso=ts,
     )
 
-    # Filter out papers already in the tree (active or hidden) + negative feedback + avoid set
+    # Filter out papers already in the tree (active or hidden) + negative feedback + avoid set,
+    # including normalized-title and external-ID dedup so duplicates of self/tree/read papers never enter.
     blocked = (
         active_ids
         | hidden_ids
@@ -471,7 +527,19 @@ def _grow_direction_locally(
         | {source_id}
         | (avoid_paper_ids or set())
     )
-    fresh_cands = {pid: p for pid, p in cands.items() if pid not in blocked}
+    blk_tkeys, blk_oas, blk_dois, blk_arxivs = _load_paper_identities_by_ids(conn, blocked)
+    other_excluded_ids = set(base_ctx["excluded_ids"]) - blocked
+    ex_tkeys, ex_oas, ex_dois, ex_arxivs = _load_paper_identities_by_ids(conn, other_excluded_ids)
+    fresh_cands = {
+        pid: p
+        for pid, p in cands.items()
+        if pid not in blocked
+        and not _paper_matches_identity(p, blk_tkeys, blk_oas, blk_dois, blk_arxivs)
+        and not (
+            pid not in other_excluded_ids
+            and _paper_matches_identity(p, ex_tkeys, ex_oas, ex_dois, ex_arxivs)
+        )
+    }
     fresh_rels = {pid: rels.get(pid, set()) for pid in fresh_cands}
 
     config = config_store.get()
@@ -748,9 +816,14 @@ def sync_anchor_switch_to_tree(
         if backward_items is not None or forward_items is not None:
             # Merge any direct citation edges to existing active tree nodes first (DAG deduplication)
             node_ctx = _build_node_expansion_context(
+                conn,
                 ctx,
                 source_paper_id=new_anchor_id,
                 hidden_ids=hidden_ids,
+            )
+            tree_tkeys, tree_oas, tree_dois, tree_arxivs = _load_paper_identities_by_ids(
+                conn,
+                active_ids | hidden_ids | {new_anchor_id},
             )
             for dir_key, items in (
                 ("backward", backward_items or []),
@@ -781,6 +854,14 @@ def sync_anchor_switch_to_tree(
                     cand_id = cand_paper["id"]
                     if cand_id == new_anchor_id or cand_id in hidden_ids:
                         continue
+                    if cand_id not in active_ids and _paper_matches_identity(
+                        cand_paper,
+                        tree_tkeys,
+                        tree_oas,
+                        tree_dois,
+                        tree_arxivs,
+                    ):
+                        continue
                     created, final_status = _upsert_tree_node(
                         conn,
                         topic_id=topic_id,
@@ -798,6 +879,15 @@ def sync_anchor_switch_to_tree(
                         added_node_ids.append(cand_id)
                         active_ids.add(cand_id)
                         new_added_for_dir += 1
+                        ctk = normalize_title_key(cand_paper.get("title"))
+                        if is_dedupable_title_key(ctk):
+                            tree_tkeys.add(ctk)
+                        if cand_paper.get("openalex_id"):
+                            tree_oas.add(str(cand_paper["openalex_id"]).strip())
+                        if cand_paper.get("doi"):
+                            tree_dois.add(str(cand_paper["doi"]).strip().lower())
+                        if cand_paper.get("arxiv_id"):
+                            tree_arxivs.add(str(cand_paper["arxiv_id"]).strip().lower())
 
                     rel_type = _resolve_tree_relation_type(
                         dir_key,
@@ -1020,7 +1110,9 @@ async def expand_tree_node(
         # Check whether local fresh candidates are already sufficient before calling external API
         active_ids, hidden_ids = _load_tree_node_sets(conn, topic_id)
         blocked = active_ids | hidden_ids | ctx["negative_ids"] | {paper_id}
+        blk_tkeys, blk_oas, blk_dois, blk_arxivs = _load_paper_identities_by_ids(conn, blocked)
         node_ctx = _build_node_expansion_context(
+            conn,
             ctx,
             source_paper_id=paper_id,
             hidden_ids=hidden_ids,
@@ -1036,7 +1128,12 @@ async def expand_tree_node(
                     direction=d,
                     ctx=node_ctx,
                 )
-                fresh_count = sum(1 for pid in local_cands if pid not in blocked)
+                fresh_count = sum(
+                    1
+                    for pid, p in local_cands.items()
+                    if pid not in blocked
+                    and not _paper_matches_identity(p, blk_tkeys, blk_oas, blk_dois, blk_arxivs)
+                )
                 if fresh_count < limit:
                     need_external = True
                     break
@@ -1318,11 +1415,23 @@ def sync_question_branch_to_tree(
             now_iso=ts,
         )
 
-        _, hidden_ids = _load_tree_node_sets(conn, topic_id)
+        active_ids, hidden_ids = _load_tree_node_sets(conn, topic_id)
+        tree_tkeys, tree_oas, tree_dois, tree_arxivs = _load_paper_identities_by_ids(
+            conn,
+            active_ids | hidden_ids | {anchor_paper_id},
+        )
         for item in recommendations:
             paper = item.get("paper") or {}
             cand_id = paper.get("id")
             if not cand_id or cand_id == anchor_paper_id or cand_id in hidden_ids:
+                continue
+            if cand_id not in active_ids and _paper_matches_identity(
+                paper,
+                tree_tkeys,
+                tree_oas,
+                tree_dois,
+                tree_arxivs,
+            ):
                 continue
             reason = item.get("reason") or (
                 f"针对疑问「{question_text[:28]}」的定向拓展" if question_text else "疑问分支推荐"
@@ -1343,6 +1452,16 @@ def sync_question_branch_to_tree(
                 continue
             if created:
                 added_ids.append(cand_id)
+                active_ids.add(cand_id)
+                ctk = normalize_title_key(paper.get("title"))
+                if is_dedupable_title_key(ctk):
+                    tree_tkeys.add(ctk)
+                if paper.get("openalex_id"):
+                    tree_oas.add(str(paper["openalex_id"]).strip())
+                if paper.get("doi"):
+                    tree_dois.add(str(paper["doi"]).strip().lower())
+                if paper.get("arxiv_id"):
+                    tree_arxivs.add(str(paper["arxiv_id"]).strip().lower())
             _upsert_tree_edge(
                 conn,
                 topic_id=topic_id,

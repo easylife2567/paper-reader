@@ -2141,9 +2141,7 @@ export function App() {
                       initialPage={paperStartPage}
                       jumpRequest={jumpRequest}
                       highlightTarget={highlightTarget}
-                      readingStatus={currentStatus}
                       onPageChange={handlePageChange}
-                      onMarkStatus={(status) => void handleChangeStatus(status)}
                       onTranslateSelection={handleTranslateSelection}
                       onAskSelection={handleAskSelection}
                       onExpandSelection={(text) => void handleExpandSelection(text)}

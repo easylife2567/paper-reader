@@ -6,7 +6,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from app.clients.academic import AcademicAPIError, AcademicClient, ExternalPaper
 from app.config import Settings
@@ -18,6 +18,7 @@ from app.db import (
     upsert_paper,
     utc_now_iso,
 )
+from app.identifiers import is_dedupable_title_key, normalize_title_key
 from app.recommender_config import RecommenderConfig, RecommenderConfigStore
 from app.venues import load_venue_config, resolve_venue_tier
 
@@ -227,6 +228,48 @@ def extract_tokens(text: str | None) -> set[str]:
 
 def _title_tokens(title: str | None) -> set[str]:
     return extract_tokens(title)
+
+
+def _collect_identity_sets(
+    papers: Iterable[dict[str, Any]],
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    title_keys: set[str] = set()
+    openalex_ids: set[str] = set()
+    dois: set[str] = set()
+    arxiv_ids: set[str] = set()
+    for p in papers:
+        tk = normalize_title_key(p.get("title"))
+        if is_dedupable_title_key(tk):
+            title_keys.add(tk)
+        if p.get("openalex_id"):
+            openalex_ids.add(str(p["openalex_id"]).strip())
+        if p.get("doi"):
+            dois.add(str(p["doi"]).strip().lower())
+        if p.get("arxiv_id"):
+            arxiv_ids.add(str(p["arxiv_id"]).strip().lower())
+    return title_keys, openalex_ids, dois, arxiv_ids
+
+
+def _paper_matches_identity(
+    paper: dict[str, Any],
+    title_keys: set[str],
+    openalex_ids: set[str],
+    dois: set[str],
+    arxiv_ids: set[str],
+) -> bool:
+    oa = (paper.get("openalex_id") or "").strip()
+    if oa and oa in openalex_ids:
+        return True
+    doi = (paper.get("doi") or "").strip().lower()
+    if doi and doi in dois:
+        return True
+    arx = (paper.get("arxiv_id") or "").strip().lower()
+    if arx and arx in arxiv_ids:
+        return True
+    tk = normalize_title_key(paper.get("title"))
+    if is_dedupable_title_key(tk) and tk in title_keys:
+        return True
+    return False
 
 
 def _jaccard(a: set[str], b: set[str]) -> float:
@@ -716,11 +759,33 @@ def _load_topic_context(
         for row in rev_rows:
             co_citers.setdefault(row["source_paper_id"], set()).add(row["target_paper_id"])
 
+    excluded_papers: list[dict[str, Any]] = []
+    if anchor_paper is not None:
+        excluded_papers.append(anchor_paper)
+    if excluded_ids:
+        ex_placeholders = ",".join("?" for _ in excluded_ids)
+        ex_rows = conn.execute(
+            f"SELECT id, title, openalex_id, doi, arxiv_id FROM papers WHERE id IN ({ex_placeholders})",
+            tuple(excluded_ids),
+        ).fetchall()
+        excluded_papers.extend(dict(r) for r in ex_rows)
+
+    (
+        excluded_title_keys,
+        excluded_openalex_ids,
+        excluded_dois,
+        excluded_arxiv_ids,
+    ) = _collect_identity_sets(excluded_papers)
+
     return {
         "topic": topic,
         "anchor_paper": anchor_paper,
         "reading_map": reading_map,
         "excluded_ids": excluded_ids,
+        "excluded_title_keys": excluded_title_keys,
+        "excluded_openalex_ids": excluded_openalex_ids,
+        "excluded_dois": excluded_dois,
+        "excluded_arxiv_ids": excluded_arxiv_ids,
         "negative_ids": negative_ids,
         "read_ids": read_ids,
         "mastered_ids": mastered_ids,
@@ -867,10 +932,22 @@ def _collect_local_candidates(
     candidates: dict[str, dict[str, Any]] = {}
     filtered_rels: dict[str, set[str]] = {}
     effective_dir = (question or {}).get("direction") if direction == "question_branch" else direction
+    excluded_title_keys: set[str] = ctx.get("excluded_title_keys") or set()
+    excluded_openalex_ids: set[str] = ctx.get("excluded_openalex_ids") or set()
+    excluded_dois: set[str] = ctx.get("excluded_dois") or set()
+    excluded_arxiv_ids: set[str] = ctx.get("excluded_arxiv_ids") or set()
 
     for row in paper_rows:
         paper = serialize_paper_row(row)
         pid = paper["id"]
+        if _paper_matches_identity(
+            paper,
+            excluded_title_keys,
+            excluded_openalex_ids,
+            excluded_dois,
+            excluded_arxiv_ids,
+        ):
+            continue
         cand_year = paper.get("year")
         if anchor_year is not None and cand_year is not None:
             if effective_dir == "backward" and cand_year > anchor_year + 1:
@@ -918,10 +995,13 @@ def _rank_candidates(
     co_citers: dict[str, set[str]] = ctx["co_citers"]
     mastered_ids: set[str] = ctx["mastered_ids"]
     weights = config.weights
+    anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs = _collect_identity_sets([anchor_paper])
 
     scored: list[dict[str, Any]] = []
     for pid, paper in candidates.items():
         if avoid_paper_ids and pid in avoid_paper_ids:
+            continue
+        if _paper_matches_identity(paper, anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs):
             continue
         rels = rel_map.get(pid, set())
         citers = co_citers.get(pid, set())
@@ -1002,9 +1082,10 @@ def _rank_candidates(
             }
         )
 
-    # Greedy selection with near-duplicate cluster penalty so top-K stays diverse
+    # Greedy selection with exact normalized-title dedup + near-duplicate cluster penalty
     remaining = list(scored)
     selected: list[dict[str, Any]] = []
+    selected_title_keys: set[str] = set()
     while remaining and len(selected) < limit:
         best_idx = 0
         best_adj_score = -1e9
@@ -1037,6 +1118,11 @@ def _rank_candidates(
                 best_dup_pen = dup_pen
 
         chosen = remaining.pop(best_idx)
+        chosen_tk = normalize_title_key(chosen["paper"].get("title"))
+        if is_dedupable_title_key(chosen_tk) and chosen_tk in selected_title_keys:
+            continue
+        if is_dedupable_title_key(chosen_tk):
+            selected_title_keys.add(chosen_tk)
         if best_dup_pen > 0:
             chosen["components"]["penalties"] = round(
                 chosen["components"]["penalties"] + best_dup_pen, 4
@@ -1052,7 +1138,15 @@ def _rank_candidates(
         and selected
         and not any(item["is_arxiv_frontier"] for item in selected)
     ):
-        frontier_pool = [item for item in remaining if item["is_arxiv_frontier"]]
+        frontier_pool = [
+            item
+            for item in remaining
+            if item["is_arxiv_frontier"]
+            and not (
+                is_dedupable_title_key(normalize_title_key(item["paper"].get("title")))
+                and normalize_title_key(item["paper"].get("title")) in selected_title_keys
+            )
+        ]
         if frontier_pool:
             frontier_pool.sort(
                 key=lambda it: (
@@ -1162,11 +1256,17 @@ async def _enrich_forward_frontier(
 
     anchor_id = anchor_paper["id"]
     anchor_year = anchor_paper.get("year")
-    anchor_title_norm = (anchor_paper.get("title") or "").strip().lower()
+    anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs = _collect_identity_sets([anchor_paper])
 
     with db.connection() as conn:
         for ext in found:
-            if ext.title.strip().lower() == anchor_title_norm:
+            ext_dict = {
+                "title": ext.title,
+                "openalex_id": ext.openalex_id,
+                "doi": ext.doi,
+                "arxiv_id": ext.arxiv_id,
+            }
+            if _paper_matches_identity(ext_dict, anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs):
                 continue
             if anchor_year is not None and ext.year is not None and ext.year < anchor_year - 1:
                 continue
@@ -1232,12 +1332,18 @@ async def _enrich_question_candidates(
         return
 
     anchor_id = anchor_paper["id"]
-    anchor_title_norm = (anchor_paper.get("title") or "").strip().lower()
+    anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs = _collect_identity_sets([anchor_paper])
     short_q = (question.get("text") or "").strip()[:40]
 
     with db.connection() as conn:
         for ext in found:
-            if ext.title.strip().lower() == anchor_title_norm:
+            ext_dict = {
+                "title": ext.title,
+                "openalex_id": ext.openalex_id,
+                "doi": ext.doi,
+                "arxiv_id": ext.arxiv_id,
+            }
+            if _paper_matches_identity(ext_dict, anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs):
                 continue
             if anchor_year is not None and ext.year is not None:
                 if q_dir == "backward" and ext.year > anchor_year + 1:
@@ -2040,6 +2146,7 @@ async def switch_topic_anchor(
                 warnings.append(f"新锚点被引文献补全失败：{exc}")
 
             if backward_ext or forward_ext or not anchor_paper.get("openalex_id"):
+                anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs = _collect_identity_sets([anchor_paper])
                 with db.connection() as conn:
                     if not anchor_paper.get("openalex_id") and ext_anchor.openalex_id:
                         try:
@@ -2051,6 +2158,19 @@ async def switch_topic_anchor(
                             pass
 
                     for ref in backward_ext:
+                        if _paper_matches_identity(
+                            {
+                                "title": ref.title,
+                                "openalex_id": ref.openalex_id,
+                                "doi": ref.doi,
+                                "arxiv_id": ref.arxiv_id,
+                            },
+                            anchor_tkeys,
+                            anchor_oas,
+                            anchor_dois,
+                            anchor_arxivs,
+                        ):
+                            continue
                         is_surv = bool(_SURVEY_RE.search(ref.title))
                         rel = "survey" if is_surv else "backward_prereq"
                         ref_row = upsert_paper(
@@ -2061,6 +2181,8 @@ async def switch_topic_anchor(
                                 venue_config=venue_config,
                             ),
                         )
+                        if ref_row["id"] == paper_id:
+                            continue
                         upsert_citation_edge(
                             conn,
                             source_paper_id=paper_id,
@@ -2070,6 +2192,19 @@ async def switch_topic_anchor(
                         )
 
                     for cit in forward_ext:
+                        if _paper_matches_identity(
+                            {
+                                "title": cit.title,
+                                "openalex_id": cit.openalex_id,
+                                "doi": cit.doi,
+                                "arxiv_id": cit.arxiv_id,
+                            },
+                            anchor_tkeys,
+                            anchor_oas,
+                            anchor_dois,
+                            anchor_arxivs,
+                        ):
+                            continue
                         cit_row = upsert_paper(
                             conn,
                             _external_to_paper_record(
@@ -2078,6 +2213,8 @@ async def switch_topic_anchor(
                                 venue_config=venue_config,
                             ),
                         )
+                        if cit_row["id"] == paper_id:
+                            continue
                         upsert_citation_edge(
                             conn,
                             source_paper_id=paper_id,

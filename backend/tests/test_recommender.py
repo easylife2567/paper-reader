@@ -100,7 +100,7 @@ def test_recommender_settings_get_update_and_validation(tmp_path: Path) -> None:
         data = resp.json()
         assert data["frontier_window_months"] == 18
         assert data["enable_arxiv_frontier_slot"] is True
-        assert data["weights"]["topic_relevance"] == 0.3
+        assert data["weights"]["topic_relevance"] == 0.48
 
         # Update weights with nested payload
         upd = client.put(

@@ -487,6 +487,7 @@ def create_app(
         cfg: Settings = Depends(get_app_settings),
         store: RecommenderConfigStore = Depends(get_rec_store),
         academic: AcademicClient = Depends(get_client),
+        llm: LLMClient = Depends(get_llm_client),
     ) -> dict[str, Any]:
         content_type = (request.headers.get("content-type") or "").lower()
         identifier: str | None = None
@@ -534,6 +535,7 @@ def create_app(
                 pdf_bytes=pdf_bytes,
                 pdf_filename=pdf_filename,
                 config_store=store,
+                llm_client=llm,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -982,6 +984,7 @@ def create_app(
         cfg: Settings = Depends(get_app_settings),
         store: RecommenderConfigStore = Depends(get_rec_store),
         academic: AcademicClient = Depends(get_client),
+        llm: LLMClient = Depends(get_llm_client),
         now: datetime = Depends(get_now),
     ) -> dict[str, Any]:
         try:
@@ -991,6 +994,7 @@ def create_app(
                 config_store=store,
                 topic_id=topic_id,
                 academic_client=academic,
+                llm_client=llm,
                 limit=limit,
                 question_limit=question_limit,
                 include_logs=include_logs,
@@ -1012,6 +1016,7 @@ def create_app(
         cfg: Settings = Depends(get_app_settings),
         store: RecommenderConfigStore = Depends(get_rec_store),
         academic: AcademicClient = Depends(get_client),
+        llm: LLMClient = Depends(get_llm_client),
         now: datetime = Depends(get_now),
     ) -> dict[str, Any]:
         try:
@@ -1024,6 +1029,7 @@ def create_app(
                 direction=payload.direction,
                 action=payload.action,
                 academic_client=academic,
+                llm_client=llm,
                 question_id=payload.question_id,
                 log_id=payload.log_id,
                 limit=payload.limit,
@@ -1074,6 +1080,7 @@ def create_app(
         cfg: Settings = Depends(get_app_settings),
         store: RecommenderConfigStore = Depends(get_rec_store),
         academic: AcademicClient = Depends(get_client),
+        llm: LLMClient = Depends(get_llm_client),
         now: datetime = Depends(get_now),
     ) -> dict[str, Any]:
         try:
@@ -1084,6 +1091,7 @@ def create_app(
                 topic_id=topic_id,
                 text=payload.text,
                 academic_client=academic,
+                llm_client=llm,
                 anchor_paper_id=payload.anchor_paper_id,
                 quote_snippet=payload.quote_snippet,
                 direction=payload.direction,
@@ -1136,6 +1144,7 @@ def create_app(
         cfg: Settings = Depends(get_app_settings),
         store: RecommenderConfigStore = Depends(get_rec_store),
         academic: AcademicClient = Depends(get_client),
+        llm: LLMClient = Depends(get_llm_client),
         now: datetime = Depends(get_now),
     ) -> dict[str, Any]:
         try:
@@ -1146,6 +1155,7 @@ def create_app(
                 topic_id=topic_id,
                 paper_id=payload.paper_id,
                 academic_client=academic,
+                llm_client=llm,
                 fetch_citations=payload.fetch_citations,
                 limit=payload.limit,
                 question_limit=payload.question_limit,
@@ -1216,6 +1226,7 @@ def create_app(
         cfg: Settings = Depends(get_app_settings),
         store: RecommenderConfigStore = Depends(get_rec_store),
         academic: AcademicClient = Depends(get_client),
+        llm: LLMClient = Depends(get_llm_client),
         now: datetime = Depends(get_now),
     ) -> dict[str, Any]:
         try:
@@ -1228,6 +1239,7 @@ def create_app(
                 direction=payload.direction,
                 limit=payload.limit,
                 academic_client=academic,
+                llm_client=llm,
                 now=now,
             )
         except LookupError as exc:
@@ -1243,6 +1255,7 @@ def create_app(
         cfg: Settings = Depends(get_app_settings),
         store: RecommenderConfigStore = Depends(get_rec_store),
         academic: AcademicClient = Depends(get_client),
+        llm: LLMClient = Depends(get_llm_client),
         now: datetime = Depends(get_now),
     ) -> dict[str, Any]:
         try:
@@ -1255,6 +1268,7 @@ def create_app(
                 action=payload.action,
                 refill=payload.refill,
                 academic_client=academic,
+                llm_client=llm,
                 now=now,
             )
         except LookupError as exc:

@@ -387,6 +387,35 @@
       ]
     },
     {
+      "canonical": "Psychological Review",
+      "tier": "S",
+      "score": 1.0,
+      "aliases": [
+        "psychological review"
+      ]
+    },
+    {
+      "canonical": "UIST",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "uist",
+        "acm symposium on user interface software and technology",
+        "user interface software and technology"
+      ]
+    },
+    {
+      "canonical": "IEEE TCSS",
+      "tier": "A",
+      "score": 0.85,
+      "aliases": [
+        "ieee tcss",
+        "tcss",
+        "ieee transactions on computational social systems",
+        "transactions on computational social systems"
+      ]
+    },
+    {
       "canonical": "arXiv",
       "tier": "preprint",
       "score": 0.4,

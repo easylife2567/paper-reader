@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import re
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,10 @@ from app.db import (
     utc_now_iso,
 )
 from app.identifiers import is_dedupable_title_key, normalize_title_key, parse_identifier
+from app.llm import LLMClient
 from app.pdf_extract import extract_pdf_hints
 from app.recommender_config import RecommenderConfigStore
+from app.services.intent_service import resolve_topic_intent
 from app.venues import load_venue_config, resolve_venue_tier
 
 _SURVEY_RE = re.compile(r"\b(?:survey|review|tutorial|overview)\b", re.IGNORECASE)
@@ -70,6 +73,7 @@ async def import_seed_paper(
     pdf_bytes: bytes | None = None,
     pdf_filename: str | None = None,
     config_store: RecommenderConfigStore | None = None,
+    llm_client: LLMClient | None = None,
 ) -> dict[str, Any]:
     warnings: list[str] = []
 
@@ -89,6 +93,7 @@ async def import_seed_paper(
     hint_title = pdf_hint.title if pdf_hint else None
 
     external_seed: ExternalPaper | None = None
+    external_offline = False
     try:
         external_seed = await academic_client.resolve_paper(
             arxiv_id=arxiv_id,
@@ -97,6 +102,7 @@ async def import_seed_paper(
         )
     except AcademicAPIError as exc:
         if pdf_bytes:
+            external_offline = True
             warnings.append(f"在线元数据补全暂不可用，已使用本地 PDF 信息导入：{exc}")
         else:
             raise
@@ -192,10 +198,16 @@ async def import_seed_paper(
             """,
             (paper_id,),
         ).fetchone()["cnt"]
+        effective_goal_row = conn.execute(
+            "SELECT goal FROM topics WHERE id = ?",
+            (topic_id,),
+        ).fetchone()
+        effective_goal = effective_goal_row["goal"] if effective_goal_row is not None else cleaned_goal
 
     used_cache = cached_edge_count > 0
     if not used_cache and external_seed and external_seed.openalex_id:
         limit = settings.max_citations_per_side
+        ref_limit = max(limit, 50)
         backward_ext: list[ExternalPaper] = []
         forward_ext: list[ExternalPaper] = []
 
@@ -203,7 +215,7 @@ async def import_seed_paper(
             try:
                 backward_ext = await academic_client.fetch_references(
                     external_seed.referenced_works,
-                    limit=limit,
+                    limit=ref_limit,
                 )
             except AcademicAPIError as exc:
                 warnings.append(f"往回参考文献拉取失败：{exc}")
@@ -260,6 +272,30 @@ async def import_seed_paper(
                     reason="引用了种子论文的后续工作",
                 )
 
+    # Resolve structured IntentProfile (cached per topic) and run Channel B main-track retrieval
+    # when importing a fresh seed or when citation graph is empty (cold start on newly published papers).
+    intent_profile = await resolve_topic_intent(
+        db=db,
+        topic_id=topic_id,
+        goal=effective_goal,
+        anchor_paper=seed_paper,
+        llm_client=llm_client,
+    )
+    if intent_profile and not used_cache and not external_offline:
+        from app.services.recommendation_service import enrich_intent_candidates
+
+        await enrich_intent_candidates(
+            db=db,
+            academic_client=academic_client,
+            venue_config=venue_config,
+            anchor_paper=seed_paper,
+            intent_profile=intent_profile,
+            direction="both",
+            now=datetime.now(timezone.utc),
+            limit=4,
+            warnings=warnings,
+        )
+
     # Read back final state consistently from SQLite
     with db.connection() as conn:
         topic_row = conn.execute("SELECT * FROM topics WHERE id = ?", (topic_id,)).fetchone()
@@ -300,6 +336,7 @@ async def import_seed_paper(
         config_store=config_store or RecommenderConfigStore(settings.recommender_config_path),
         topic_id=topic_id,
         seed_paper_id=paper_id,
+        intent_profile=intent_profile,
     )
 
     return {

@@ -470,7 +470,7 @@ class AcademicClient:
         self,
         referenced_work_ids: list[str],
         *,
-        limit: int = 25,
+        limit: int = 50,
     ) -> list[ExternalPaper]:
         short_ids = [
             short
@@ -480,8 +480,8 @@ class AcademicClient:
         if not short_ids or limit <= 0:
             return []
 
-        # OpenAlex pipe filter comfortably supports up to 50 IDs per request
-        batch_ids = short_ids[: max(limit * 2, 50)][:50]
+        # OpenAlex pipe filter comfortably supports up to 50 IDs in a single request
+        batch_ids = short_ids[:50]
         data = await self._get_json(
             f"{OPENALEX_BASE}/works",
             params=self._openalex_params(

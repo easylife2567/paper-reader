@@ -19,8 +19,18 @@ from app.db import (
     utc_now_iso,
 )
 from app.identifiers import is_dedupable_title_key, normalize_title_key
+from app.llm import LLMClient
 from app.recommender_config import RecommenderConfig, RecommenderConfigStore
+from app.services.intent_service import (
+    DEFAULT_GENERIC_COMPONENTS,
+    load_cached_or_fallback_intent,
+    resolve_topic_intent,
+    translate_question_to_english_query,
+    translate_question_to_english_query_sync,
+)
 from app.venues import load_venue_config, resolve_venue_tier
+
+INTENT_EDGE_REASON_PREFIX = "研究意图主线检索"
 
 NEGATIVE_ACTIONS = frozenset({"skip", "dismiss", "too_hard", "already_read"})
 VALID_FEEDBACK_ACTIONS = frozenset(
@@ -340,38 +350,233 @@ def is_recent_arxiv_preprint(
     return False
 
 
+def _matches_phrase(text_lower: str, phrase: str) -> bool:
+    cleaned = phrase.strip().lower()
+    if not cleaned or not text_lower:
+        return False
+    if len(cleaned) <= 3 or (" " not in cleaned and len(cleaned) <= 4):
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(cleaned)}(?![a-z0-9])", text_lower))
+    return cleaned in text_lower
+
+
+def _compute_intent_relevance(
+    candidate: dict[str, Any],
+    intent_profile: dict[str, Any] | None,
+) -> float:
+    if not intent_profile:
+        return 0.0
+    title_l = (candidate.get("title") or "").lower()
+    abs_l = (candidate.get("abstract") or "").lower()
+    if not title_l and not abs_l:
+        return 0.0
+
+    core_phrases: list[str] = list(intent_profile.get("core_phrases") or [])
+    core_tokens: set[str] = set(intent_profile.get("core_tokens") or [])
+    if not core_tokens and intent_profile.get("raw_goal"):
+        core_tokens = extract_tokens(intent_profile.get("raw_goal"))
+
+    cand_title_tokens = extract_tokens(candidate.get("title"))
+    cand_abs_tokens = extract_tokens(candidate.get("abstract"))
+
+    tok_sim = _overlap_score(core_tokens, cand_title_tokens, cand_abs_tokens) if core_tokens else 0.0
+
+    title_phrase_hits = sum(1 for ph in core_phrases if _matches_phrase(title_l, ph))
+    abs_phrase_hits = sum(1 for ph in core_phrases if _matches_phrase(abs_l, ph))
+    phrase_boost = min(0.85, title_phrase_hits * 0.45 + abs_phrase_hits * 0.22)
+
+    if phrase_boost > 0.0:
+        return round(min(1.0, max(tok_sim, 0.55 * phrase_boost + 0.45 * tok_sim)), 4)
+    return round(min(1.0, tok_sim), 4)
+
+
+def _is_generic_component_paper(
+    candidate: dict[str, Any],
+    *,
+    exclude_components: Iterable[str],
+    intent_relevance: float,
+) -> bool:
+    """Detect pure generic algorithm/infrastructure components (e.g., GAT, Faiss, BART)
+    while protecting domain papers that merely use such components to solve the user's goal."""
+    if intent_relevance >= 0.50:
+        return False
+    title_l = (candidate.get("title") or "").lower()
+    if not title_l:
+        return False
+    for term in exclude_components:
+        if _matches_phrase(title_l, term):
+            return True
+    return False
+
+
+def _filter_anchor_tokens(
+    tokens: set[str],
+    exclude_components: Iterable[str],
+) -> set[str]:
+    if not tokens or not exclude_components:
+        return tokens
+    excluded_words: set[str] = set()
+    for comp in exclude_components:
+        for w in _EN_TOKEN_RE.findall(comp.lower()):
+            norm = _normalize_en_token(w)
+            if len(norm) >= 2:
+                excluded_words.add(norm)
+    filtered = tokens - excluded_words
+    return filtered or tokens
+
+
 def _compute_topic_relevance(
     candidate: dict[str, Any],
     *,
     anchor_tokens: set[str],
     goal_tokens: set[str],
     question_tokens: set[str] | None = None,
+    intent_profile: dict[str, Any] | None = None,
+    anchor_title_tokens: set[str] | None = None,
 ) -> tuple[float, float]:
+    topic_rel, _, _, q_sim, _ = _compute_topic_relevance_detailed(
+        candidate,
+        anchor_tokens=anchor_tokens,
+        goal_tokens=goal_tokens,
+        question_tokens=question_tokens,
+        intent_profile=intent_profile,
+        anchor_title_tokens=anchor_title_tokens,
+    )
+    return topic_rel, q_sim
+
+
+def _compute_topic_relevance_detailed(
+    candidate: dict[str, Any],
+    *,
+    anchor_tokens: set[str],
+    goal_tokens: set[str],
+    question_tokens: set[str] | None = None,
+    intent_profile: dict[str, Any] | None = None,
+    anchor_title_tokens: set[str] | None = None,
+) -> tuple[float, float, float, float, bool]:
+    """Returns (topic_relevance, intent_relevance, anchor_relevance, question_overlap, is_component)."""
     cand_title_tokens = extract_tokens(candidate.get("title"))
     cand_abs_tokens = extract_tokens(candidate.get("abstract"))
     if not cand_title_tokens and not cand_abs_tokens:
-        return 0.25, 0.0
+        return 0.25, 0.0, 0.25, 0.0, False
 
-    anchor_sim = _overlap_score(anchor_tokens, cand_title_tokens, cand_abs_tokens)
-    goal_sim = _overlap_score(goal_tokens, cand_title_tokens, cand_abs_tokens) if goal_tokens else 0.0
+    exclude_components: list[str]
+    if intent_profile:
+        exclude_components = list(intent_profile.get("exclude_components") or DEFAULT_GENERIC_COMPONENTS)
+    else:
+        # Without explicit goal, never exclude terms present in anchor paper's own title
+        base_title_l = " ".join(sorted(anchor_title_tokens or anchor_tokens))
+        exclude_components = [
+            term for term in DEFAULT_GENERIC_COMPONENTS
+            if not any(w in base_title_l for w in _EN_TOKEN_RE.findall(term) if len(w) >= 4)
+        ]
+
+    clean_anchor_tokens = _filter_anchor_tokens(anchor_tokens, exclude_components)
+    clean_anchor_title_tokens = (
+        _filter_anchor_tokens(anchor_title_tokens, exclude_components)
+        if anchor_title_tokens
+        else set()
+    )
+
+    if clean_anchor_title_tokens and clean_anchor_tokens:
+        t_sim = _overlap_score(clean_anchor_title_tokens, cand_title_tokens, cand_abs_tokens)
+        full_sim = _overlap_score(clean_anchor_tokens, cand_title_tokens, cand_abs_tokens)
+        anchor_rel = round(min(1.0, 0.65 * t_sim + 0.35 * full_sim), 4)
+    else:
+        anchor_rel = _overlap_score(clean_anchor_tokens, cand_title_tokens, cand_abs_tokens)
+
+    if intent_profile:
+        intent_rel = _compute_intent_relevance(candidate, intent_profile)
+    elif goal_tokens:
+        intent_rel = _overlap_score(goal_tokens, cand_title_tokens, cand_abs_tokens)
+    else:
+        intent_rel = anchor_rel
+
+    is_component = _is_generic_component_paper(
+        candidate,
+        exclude_components=exclude_components,
+        intent_relevance=intent_rel,
+    )
 
     if question_tokens:
         q_sim = _overlap_score(question_tokens, cand_title_tokens, cand_abs_tokens)
-        if goal_tokens:
-            rel = 0.70 * q_sim + 0.20 * anchor_sim + 0.10 * goal_sim
+        if intent_profile or goal_tokens:
+            rel = 0.70 * q_sim + 0.20 * anchor_rel + 0.10 * intent_rel
         else:
-            rel = 0.75 * q_sim + 0.25 * anchor_sim
-        return round(min(1.0, rel), 4), q_sim
+            rel = 0.75 * q_sim + 0.25 * anchor_rel
+        return round(min(1.0, rel), 4), intent_rel, anchor_rel, q_sim, is_component
 
-    if anchor_tokens and goal_tokens:
-        rel = 0.65 * anchor_sim + 0.35 * goal_sim
+    if intent_profile:
+        # Goal-driven weighting: intent dominates over raw anchor lexical overlap
+        rel = 0.70 * intent_rel + 0.30 * anchor_rel
+    elif anchor_tokens and goal_tokens:
+        rel = 0.70 * intent_rel + 0.30 * anchor_rel
     elif anchor_tokens:
-        rel = anchor_sim
+        rel = anchor_rel
     elif goal_tokens:
-        rel = goal_sim
+        rel = intent_rel
     else:
         rel = 0.30
-    return round(min(1.0, rel), 4), 0.0
+
+    return round(min(1.0, rel), 4), intent_rel, anchor_rel, 0.0, is_component
+
+
+def _classify_recommendation_tier(
+    candidate: dict[str, Any],
+    *,
+    direction: str,
+    relation_types: set[str],
+    recall_channel: str,
+    has_intent: bool,
+    intent_rel: float,
+    anchor_rel: float,
+    topic_rel: float,
+    q_overlap: float,
+    is_component: bool,
+    co_citation_count: int,
+    is_frontier: bool,
+) -> tuple[bool, str, str | None, float]:
+    """Classify candidate into (keep, recommendation_tier, tier_reason, component_penalty)."""
+    survey = is_survey_paper(candidate, relation_types)
+    is_direct_citation = (
+        recall_channel in ("citation_graph", "both")
+        and bool(relation_types & {"backward_prereq", "survey", "forward_advance", "co_citation"})
+    )
+
+    if direction == "question_branch":
+        # Hard filter unrelated noise (e.g. Bilex Rx with topic_rel=0.0, q_overlap=0.0)
+        if q_overlap < 0.15 and topic_rel < 0.20:
+            return False, "secondary", None, 0.0
+        if has_intent and (intent_rel < 0.30 or is_component):
+            return True, "secondary", "概念补课", 0.06
+        return True, "primary", "主线相关", 0.0
+
+    primary_label = (
+        "主线综述" if survey else ("主线前沿" if (direction == "forward" and is_frontier) else "主线相关")
+    )
+
+    if has_intent:
+        if intent_rel >= 0.35 and not is_component:
+            return True, "primary", primary_label, 0.0
+        if recall_channel == "intent_search" and not is_direct_citation:
+            if is_frontier and anchor_rel >= 0.35 and not is_component:
+                return True, "primary", "主线前沿", 0.0
+            return False, "secondary", None, 0.0
+        if is_direct_citation:
+            if is_component:
+                return True, "secondary", "前置组件", 0.12
+            if anchor_rel >= 0.12 or intent_rel >= 0.18 or co_citation_count >= 2:
+                return True, "secondary", "跨领域方法", 0.06
+            return True, "secondary", "跨领域方法", 0.08
+        if topic_rel < 0.20:
+            return False, "secondary", None, 0.0
+        return True, "secondary", "跨领域方法", 0.08
+
+    # No explicit goal: preserve backward compatibility while still demoting pure generic components
+    if is_component and anchor_rel < 0.30:
+        return True, "secondary", "前置组件", 0.10
+    if is_direct_citation or topic_rel >= 0.15 or co_citation_count >= 2:
+        return True, "primary", primary_label, 0.0
+    return False, "secondary", None, 0.0
 
 
 def _compute_role_match(
@@ -399,8 +604,6 @@ def _compute_role_match(
         if co_citation_count >= 2:
             score += 0.20
         if role_tag in ("prerequisite", "foundational", "survey"):
-            score += 0.10
-        if citations >= 1000 and (anchor_year is None or (cand_year is not None and cand_year <= anchor_year)):
             score += 0.10
         return round(min(1.0, score), 4)
 
@@ -577,6 +780,9 @@ def generate_reason(
     frontier_protected: bool,
     question_text: str | None = None,
     question_direction: str | None = None,
+    recommendation_tier: str = "primary",
+    tier_reason: str | None = None,
+    recall_channel: str = "citation_graph",
 ) -> str:
     if direction == "question_branch" and question_text:
         short_q = " ".join(question_text.strip().split())
@@ -601,11 +807,24 @@ def generate_reason(
         return "近 18 个月 arXiv 前沿预印本，聚焦该方向的最新进展。"
 
     venue_label = _venue_year_label(candidate)
+    if recommendation_tier == "secondary":
+        if tier_reason == "前置组件":
+            if venue_weight >= 0.65 and candidate.get("venue"):
+                return f"发表于 {venue_label} 的底层方法组件，供补齐前置概念时参考。"
+            return "当前论文用到的底层方法组件，供补齐前置概念时参考。"
+        if tier_reason == "跨领域方法":
+            return "当前论文引用的跨领域参考方法，与研究主线有一定距离，可按需查阅。"
+
     survey = is_survey_paper(candidate, relation_types)
     if survey:
         if venue_weight >= 0.65 and candidate.get("venue"):
             return f"发表于 {venue_label} 的领域综述，可快速梳理整体脉络。"
         return "该方向代表性综述，适合快速梳理前置与演进脉络。"
+
+    if recall_channel == "intent_search":
+        if direction == "forward":
+            return f"紧扣当前研究意图的后续主线文献（{venue_label}），值得对照阅读。"
+        return f"紧扣当前研究意图的核心主线文献（{venue_label}），适合作为前置主线阅读。"
 
     if direction == "forward":
         if venue_weight >= 0.65 and "forward_advance" in relation_types:
@@ -960,6 +1179,46 @@ def _collect_local_candidates(
     return candidates, filtered_rels
 
 
+def _collect_recall_channels(
+    conn: sqlite3.Connection,
+    *,
+    anchor_id: str,
+    candidate_ids: Iterable[str],
+) -> dict[str, str]:
+    """Identify whether each candidate came from citation_graph, intent_search, or both."""
+    cids = list(candidate_ids)
+    if not cids:
+        return {}
+    placeholders = ",".join("?" for _ in cids)
+    rows = conn.execute(
+        f"""
+        SELECT target_paper_id, reason
+        FROM citation_edges
+        WHERE source_paper_id = ? AND target_paper_id IN ({placeholders})
+        """,
+        (anchor_id, *cids),
+    ).fetchall()
+    sources_map: dict[str, set[str]] = {}
+    for row in rows:
+        pid = row["target_paper_id"]
+        reason = (row["reason"] or "").strip()
+        if reason.startswith(INTENT_EDGE_REASON_PREFIX) or reason == "近 18 个月前沿检索补足":
+            sources_map.setdefault(pid, set()).add("intent_search")
+        else:
+            sources_map.setdefault(pid, set()).add("citation_graph")
+
+    channels: dict[str, str] = {}
+    for pid in cids:
+        srcs = sources_map.get(pid)
+        if not srcs:
+            channels[pid] = "citation_graph"
+        elif len(srcs) >= 2:
+            channels[pid] = "both"
+        else:
+            channels[pid] = next(iter(srcs))
+    return channels
+
+
 def _rank_candidates(
     candidates: dict[str, dict[str, Any]],
     rel_map: dict[str, set[str]],
@@ -974,28 +1233,48 @@ def _rank_candidates(
     limit: int,
     question: dict[str, Any] | None = None,
     avoid_paper_ids: set[str] | None = None,
+    intent_profile: dict[str, Any] | None = None,
+    recall_channels: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     if not candidates or limit <= 0:
         return []
 
     anchor_year = anchor_paper.get("year")
+    anchor_title_tokens = extract_tokens(anchor_paper.get("title"))
     anchor_tokens = extract_tokens(
         f"{anchor_paper.get('title') or ''} {anchor_paper.get('abstract') or ''}"
     )
-    goal_tokens = extract_tokens(topic_goal)
+    resolved_intent = intent_profile
+    if resolved_intent is None and topic_goal:
+        resolved_intent = load_cached_or_fallback_intent(ctx.get("topic"), anchor_paper)
+
+    goal_tokens = (
+        set(resolved_intent.get("core_tokens") or [])
+        if resolved_intent
+        else extract_tokens(topic_goal)
+    )
+    has_intent = bool(resolved_intent and (resolved_intent.get("core_phrases") or resolved_intent.get("core_tokens")))
+
     question_text = (question or {}).get("text")
     question_direction = (question or {}).get("direction")
-    question_tokens = (
-        extract_tokens(f"{question_text or ''} {(question or {}).get('quote_snippet') or ''}")
-        if question
-        else None
-    )
+    question_tokens: set[str] | None = None
+    if question:
+        raw_q_tokens = extract_tokens(
+            f"{question_text or ''} {(question or {}).get('quote_snippet') or ''}"
+        )
+        en_q_query = translate_question_to_english_query_sync(
+            question_text,
+            (question or {}).get("quote_snippet"),
+            anchor_paper.get("title"),
+        )
+        question_tokens = raw_q_tokens | extract_tokens(en_q_query)
 
     reading_map: dict[str, dict[str, Any]] = ctx["reading_map"]
     co_citers: dict[str, set[str]] = ctx["co_citers"]
     mastered_ids: set[str] = ctx["mastered_ids"]
     weights = config.weights
     anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs = _collect_identity_sets([anchor_paper])
+    channels_lookup = recall_channels or {}
 
     scored: list[dict[str, Any]] = []
     for pid, paper in candidates.items():
@@ -1012,13 +1291,34 @@ def _rank_candidates(
             now=now,
             window_months=config.frontier_window_months,
         )
+        recall_channel = channels_lookup.get(pid, "citation_graph")
 
-        topic_rel, q_overlap = _compute_topic_relevance(
+        topic_rel, intent_rel, anchor_rel, q_overlap, is_component = _compute_topic_relevance_detailed(
             paper,
             anchor_tokens=anchor_tokens,
             goal_tokens=goal_tokens,
             question_tokens=question_tokens,
+            intent_profile=resolved_intent,
+            anchor_title_tokens=anchor_title_tokens,
         )
+
+        keep, rec_tier, tier_reason, component_penalty = _classify_recommendation_tier(
+            paper,
+            direction=direction,
+            relation_types=rels,
+            recall_channel=recall_channel,
+            has_intent=has_intent,
+            intent_rel=intent_rel,
+            anchor_rel=anchor_rel,
+            topic_rel=topic_rel,
+            q_overlap=q_overlap,
+            is_component=is_component,
+            co_citation_count=co_citation_count,
+            is_frontier=is_frontier,
+        )
+        if not keep:
+            continue
+
         role_score = _compute_role_match(
             paper,
             direction=direction,
@@ -1045,7 +1345,7 @@ def _rank_candidates(
             question_direction=question_direction,
         )
 
-        penalties = minor_time_penalty
+        penalties = minor_time_penalty + component_penalty
         state = reading_map.get(pid)
         if state and state.get("status") == "reading":
             penalties += config.reading_state_penalty
@@ -1070,6 +1370,13 @@ def _rank_candidates(
                 "is_arxiv_frontier": is_frontier,
                 "frontier_protected": False,
                 "question_overlap": q_overlap,
+                "recommendation_tier": rec_tier,
+                "tier_reason": tier_reason,
+                "recall_channel": recall_channel,
+                "is_component": is_component,
+                "intent_relevance": intent_rel,
+                "anchor_relevance": anchor_rel,
+                "component_penalty": round(component_penalty, 4),
                 "components": {
                     "topic_relevance": topic_rel,
                     "role_match": role_score,
@@ -1082,7 +1389,9 @@ def _rank_candidates(
             }
         )
 
-    # Greedy selection with exact normalized-title dedup + near-duplicate cluster penalty
+    # Greedy selection: prioritize 'primary' over 'secondary' under normal topic weighting,
+    # while still respecting explicit user overrides when topic_relevance is tuned very low (< 0.20).
+    enforce_primary_first = weights.topic_relevance >= 0.20
     remaining = list(scored)
     selected: list[dict[str, Any]] = []
     selected_title_keys: set[str] = set()
@@ -1097,7 +1406,9 @@ def _rank_candidates(
                     dup_pen = config.duplicate_cluster_penalty
                     break
             adj_score = round(item["score"] - dup_pen, 4)
+            tier_rank = (1 if item["recommendation_tier"] == "primary" else 0) if enforce_primary_first else 0
             tie_key = (
+                tier_rank,
                 adj_score,
                 item["co_citation_count"],
                 item["components"]["venue_weight"],
@@ -1105,7 +1416,13 @@ def _rank_candidates(
                 item["paper_id"],
             )
             best_item = remaining[best_idx]
+            best_tier_rank = (
+                (1 if best_item["recommendation_tier"] == "primary" else 0)
+                if enforce_primary_first
+                else 0
+            )
             best_tie_key = (
+                best_tier_rank,
                 best_adj_score,
                 best_item["co_citation_count"],
                 best_item["components"]["venue_weight"],
@@ -1131,6 +1448,7 @@ def _rank_candidates(
         selected.append(chosen)
 
     # Enforce recent 12-18 month arXiv frontier protection slot on forward recommendations
+    # (only promote 'primary' frontier candidates so off-topic preprints never displace main-track papers)
     if (
         direction == "forward"
         and limit >= 2
@@ -1142,6 +1460,11 @@ def _rank_candidates(
             item
             for item in remaining
             if item["is_arxiv_frontier"]
+            and not item["is_component"]
+            and (
+                item["recommendation_tier"] == "primary"
+                or item["recall_channel"] in ("citation_graph", "both")
+            )
             and not (
                 is_dedupable_title_key(normalize_title_key(item["paper"].get("title")))
                 and normalize_title_key(item["paper"].get("title")) in selected_title_keys
@@ -1179,11 +1502,17 @@ def _rank_candidates(
         )
         breakdown = {
             "topic_relevance": comp["topic_relevance"],
+            "intent_relevance": item["intent_relevance"],
+            "anchor_relevance": item["anchor_relevance"],
             "role_match": comp["role_match"],
             "citation_strength": comp["citation_strength"],
             "venue_weight": comp["venue_weight"],
             "time_fit": comp["time_fit"],
             "penalties": comp["penalties"],
+            "component_penalty": item["component_penalty"],
+            "recommendation_tier": item["recommendation_tier"],
+            "tier_reason": item["tier_reason"],
+            "recall_channel": item["recall_channel"],
             "co_citation_count": item["co_citation_count"],
             "is_arxiv_frontier": item["is_arxiv_frontier"],
             "frontier_protected": item["frontier_protected"],
@@ -1199,6 +1528,9 @@ def _rank_candidates(
             frontier_protected=item["frontier_protected"],
             question_text=question_text,
             question_direction=question_direction,
+            recommendation_tier=item["recommendation_tier"],
+            tier_reason=item["tier_reason"],
+            recall_channel=item["recall_channel"],
         )
         results.append(
             {
@@ -1207,6 +1539,8 @@ def _rank_candidates(
                 "score": recomputed_score,
                 "score_breakdown": breakdown,
                 "reason": reason,
+                "recommendation_tier": item["recommendation_tier"],
+                "tier_reason": item["tier_reason"],
                 "log_id": None,
                 "question_id": (question or {}).get("id"),
                 "is_arxiv_frontier": item["is_arxiv_frontier"],
@@ -1215,6 +1549,132 @@ def _rank_candidates(
             }
         )
     return results
+
+
+async def enrich_intent_candidates(
+    *,
+    db: Database,
+    academic_client: AcademicClient,
+    venue_config: dict[str, Any],
+    anchor_paper: dict[str, Any],
+    intent_profile: dict[str, Any] | None,
+    direction: str,
+    now: datetime,
+    limit: int,
+    warnings: list[str],
+) -> int:
+    """Channel B: actively retrieve main-track literature from OpenAlex using IntentProfile queries.
+
+    Hard-filters returned candidates by intent_relevance >= 0.30 and excludes generic components
+    before persisting to papers/citation_edges so noisy results never pollute the local graph.
+    """
+    if not intent_profile:
+        return 0
+    queries: list[str] = [q for q in (intent_profile.get("queries") or []) if isinstance(q, str) and q.strip()][:2]
+    if not queries:
+        return 0
+
+    anchor_id = anchor_paper["id"]
+    anchor_year = anchor_paper.get("year")
+    exclude_components = list(intent_profile.get("exclude_components") or DEFAULT_GENERIC_COMPONENTS)
+    raw_goal_short = (intent_profile.get("raw_goal") or "").strip()[:30]
+    anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs = _collect_identity_sets([anchor_paper])
+
+    directions = ("backward", "forward") if direction == "both" else (direction,)
+    per_query_limit = max(limit * 2, 6)
+    added_count = 0
+
+    network_failed = False
+    for d in directions:
+        if d not in ("backward", "forward") or network_failed:
+            continue
+        from_year = anchor_year if (d == "forward" and anchor_year is not None) else None
+        to_year = anchor_year if (d == "backward" and anchor_year is not None) else None
+
+        found: list[ExternalPaper] = []
+        seen_ext_keys: set[str] = set()
+        for q in queries:
+            try:
+                batch = await academic_client.search_openalex_works(
+                    q,
+                    limit=per_query_limit,
+                    from_year=from_year,
+                    to_year=to_year,
+                )
+            except Exception as exc:
+                warnings.append(f"研究意图主线检索暂不可用：{exc}")
+                network_failed = True
+                break
+            for ext in batch:
+                key = ext.openalex_id or normalize_title_key(ext.title)
+                if key and key in seen_ext_keys:
+                    continue
+                if key:
+                    seen_ext_keys.add(key)
+                found.append(ext)
+
+        if not found:
+            continue
+
+        with db.connection() as conn:
+            for ext in found:
+                ext_dict = {
+                    "title": ext.title,
+                    "abstract": ext.abstract,
+                    "openalex_id": ext.openalex_id,
+                    "doi": ext.doi,
+                    "arxiv_id": ext.arxiv_id,
+                }
+                if _paper_matches_identity(ext_dict, anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs):
+                    continue
+                if anchor_year is not None and ext.year is not None:
+                    if d == "backward" and ext.year > anchor_year + 1:
+                        continue
+                    if d == "forward" and ext.year < anchor_year - 1:
+                        continue
+
+                intent_rel = _compute_intent_relevance(ext_dict, intent_profile)
+                if intent_rel < 0.30:
+                    continue
+                if _is_generic_component_paper(
+                    ext_dict,
+                    exclude_components=exclude_components,
+                    intent_relevance=intent_rel,
+                ):
+                    continue
+
+                is_surv = bool(_SURVEY_RE.search(ext.title))
+                rel_type = (
+                    "forward_advance"
+                    if d == "forward"
+                    else ("survey" if is_surv else "backward_prereq")
+                )
+                role_tag = (
+                    "followup"
+                    if d == "forward"
+                    else ("survey" if is_surv else "prerequisite")
+                )
+                saved = upsert_paper(
+                    conn,
+                    _external_to_paper_record(ext, role_tag=role_tag, venue_config=venue_config),
+                )
+                if saved["id"] == anchor_id:
+                    continue
+                edge_reason = (
+                    f"{INTENT_EDGE_REASON_PREFIX}：{raw_goal_short}"
+                    if raw_goal_short
+                    else INTENT_EDGE_REASON_PREFIX
+                )
+                upsert_citation_edge(
+                    conn,
+                    source_paper_id=anchor_id,
+                    target_paper_id=saved["id"],
+                    relation_type=rel_type,
+                    reason=edge_reason,
+                )
+                added_count += 1
+
+    return added_count
 
 
 async def _enrich_forward_frontier(
@@ -1227,8 +1687,13 @@ async def _enrich_forward_frontier(
     now: datetime,
     limit: int,
     warnings: list[str],
+    intent_profile: dict[str, Any] | None = None,
 ) -> None:
-    query = _build_search_query(anchor_paper.get("title"), topic_goal, max_terms=5)
+    intent_queries = [
+        q for q in ((intent_profile or {}).get("queries") or [])
+        if isinstance(q, str) and q.strip()
+    ]
+    query = intent_queries[0] if intent_queries else _build_search_query(anchor_paper.get("title"), topic_goal, max_terms=5)
     if not query:
         return
 
@@ -1257,11 +1722,13 @@ async def _enrich_forward_frontier(
     anchor_id = anchor_paper["id"]
     anchor_year = anchor_paper.get("year")
     anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs = _collect_identity_sets([anchor_paper])
+    exclude_components = list((intent_profile or {}).get("exclude_components") or DEFAULT_GENERIC_COMPONENTS)
 
     with db.connection() as conn:
         for ext in found:
             ext_dict = {
                 "title": ext.title,
+                "abstract": ext.abstract,
                 "openalex_id": ext.openalex_id,
                 "doi": ext.doi,
                 "arxiv_id": ext.arxiv_id,
@@ -1270,6 +1737,22 @@ async def _enrich_forward_frontier(
                 continue
             if anchor_year is not None and ext.year is not None and ext.year < anchor_year - 1:
                 continue
+            if intent_profile:
+                intent_rel = _compute_intent_relevance(ext_dict, intent_profile)
+                anchor_title_toks = extract_tokens(anchor_paper.get("title"))
+                anchor_rel = _overlap_score(
+                    anchor_title_toks,
+                    extract_tokens(ext.title),
+                    extract_tokens(ext.abstract),
+                )
+                if max(intent_rel, anchor_rel) < 0.20:
+                    continue
+                if _is_generic_component_paper(
+                    ext_dict,
+                    exclude_components=exclude_components,
+                    intent_relevance=max(intent_rel, anchor_rel),
+                ):
+                    continue
             saved = upsert_paper(
                 conn,
                 _external_to_paper_record(ext, role_tag="followup", venue_config=venue_config),
@@ -1294,11 +1777,13 @@ async def _enrich_question_candidates(
     question: dict[str, Any],
     limit: int,
     warnings: list[str],
+    llm_client: LLMClient | None = None,
 ) -> None:
-    query = _build_search_query(
+    query = await translate_question_to_english_query(
         question.get("text"),
         question.get("quote_snippet"),
         anchor_paper.get("title"),
+        llm_client=llm_client,
         max_terms=6,
     )
     if not query:
@@ -1334,6 +1819,10 @@ async def _enrich_question_candidates(
     anchor_id = anchor_paper["id"]
     anchor_tkeys, anchor_oas, anchor_dois, anchor_arxivs = _collect_identity_sets([anchor_paper])
     short_q = (question.get("text") or "").strip()[:40]
+    q_match_tokens = (
+        extract_tokens(query)
+        | extract_tokens(f"{question.get('text') or ''} {question.get('quote_snippet') or ''}")
+    )
 
     with db.connection() as conn:
         for ext in found:
@@ -1349,6 +1838,15 @@ async def _enrich_question_candidates(
                 if q_dir == "backward" and ext.year > anchor_year + 1:
                     continue
                 if q_dir == "forward" and ext.year < anchor_year - 1:
+                    continue
+            # Hard filter unrelated search noise before persisting to citation_edges
+            if q_match_tokens:
+                q_sim = _overlap_score(
+                    q_match_tokens,
+                    extract_tokens(ext.title),
+                    extract_tokens(ext.abstract),
+                )
+                if q_sim < 0.20:
                     continue
             role = "survey" if _SURVEY_RE.search(ext.title) else (
                 "prerequisite" if q_dir == "backward" else "followup"
@@ -1424,6 +1922,7 @@ async def get_topic_recommendations(
     config_store: RecommenderConfigStore,
     topic_id: str,
     academic_client: AcademicClient | None = None,
+    llm_client: LLMClient | None = None,
     limit: int = 4,
     question_limit: int = 3,
     include_logs: bool = True,
@@ -1453,12 +1952,26 @@ async def get_topic_recommendations(
 
         anchor_id = anchor_paper["id"]
         anchor_year = anchor_paper.get("year")
-        fwd_cands, _ = _collect_local_candidates(
+        topic_goal = ctx["topic"].get("goal")
+        bwd_cands_init, bwd_rels_init = _collect_local_candidates(
+            conn,
+            anchor_id=anchor_id,
+            anchor_year=anchor_year,
+            direction="backward",
+            ctx=ctx,
+        )
+        fwd_cands, fwd_rels_init = _collect_local_candidates(
             conn,
             anchor_id=anchor_id,
             anchor_year=anchor_year,
             direction="forward",
             ctx=ctx,
+        )
+        bwd_channels_init = _collect_recall_channels(
+            conn, anchor_id=anchor_id, candidate_ids=bwd_cands_init.keys()
+        )
+        fwd_channels_init = _collect_recall_channels(
+            conn, anchor_id=anchor_id, candidate_ids=fwd_cands.keys()
         )
         has_local_frontier = any(
             is_recent_arxiv_preprint(
@@ -1467,17 +1980,77 @@ async def get_topic_recommendations(
             for p in fwd_cands.values()
         )
 
-    if enrich_frontier and academic_client is not None and (not has_local_frontier or len(fwd_cands) < limit):
-        await _enrich_forward_frontier(
-            db=db,
-            academic_client=academic_client,
-            venue_config=venue_config,
-            anchor_paper=anchor_paper,
-            topic_goal=ctx["topic"].get("goal"),
-            now=current_now,
-            limit=limit,
-            warnings=warnings,
-        )
+    intent_profile = await resolve_topic_intent(
+        db=db,
+        topic_id=topic_id,
+        goal=topic_goal,
+        anchor_paper=anchor_paper,
+        llm_client=llm_client,
+    )
+
+    if enrich_frontier and academic_client is not None:
+        if intent_profile:
+            # Check whether local primary candidates already satisfy backward/forward demand
+            pre_bwd = _rank_candidates(
+                bwd_cands_init,
+                bwd_rels_init,
+                direction="backward",
+                anchor_paper=anchor_paper,
+                topic_goal=topic_goal,
+                ctx=ctx,
+                config=config,
+                venue_config=venue_config,
+                now=current_now,
+                limit=limit,
+                intent_profile=intent_profile,
+                recall_channels=bwd_channels_init,
+            )
+            pre_fwd = _rank_candidates(
+                fwd_cands,
+                fwd_rels_init,
+                direction="forward",
+                anchor_paper=anchor_paper,
+                topic_goal=topic_goal,
+                ctx=ctx,
+                config=config,
+                venue_config=venue_config,
+                now=current_now,
+                limit=limit,
+                intent_profile=intent_profile,
+                recall_channels=fwd_channels_init,
+            )
+            bwd_primary_cnt = sum(1 for it in pre_bwd if it.get("recommendation_tier") == "primary")
+            fwd_primary_cnt = sum(1 for it in pre_fwd if it.get("recommendation_tier") == "primary")
+            if bwd_primary_cnt < limit or fwd_primary_cnt < limit:
+                need_dir = (
+                    "both"
+                    if (bwd_primary_cnt < limit and fwd_primary_cnt < limit)
+                    else ("backward" if bwd_primary_cnt < limit else "forward")
+                )
+                await enrich_intent_candidates(
+                    db=db,
+                    academic_client=academic_client,
+                    venue_config=venue_config,
+                    anchor_paper=anchor_paper,
+                    intent_profile=intent_profile,
+                    direction=need_dir,
+                    now=current_now,
+                    limit=limit,
+                    warnings=warnings,
+                )
+
+        if not has_local_frontier or len(fwd_cands) < limit:
+            await _enrich_forward_frontier(
+                db=db,
+                academic_client=academic_client,
+                venue_config=venue_config,
+                anchor_paper=anchor_paper,
+                topic_goal=topic_goal,
+                now=current_now,
+                limit=limit,
+                warnings=warnings,
+                intent_profile=intent_profile,
+            )
 
     with db.connection() as conn:
         ctx = _load_topic_context(conn, topic_id)
@@ -1494,6 +2067,9 @@ async def get_topic_recommendations(
             direction="backward",
             ctx=ctx,
         )
+        bwd_channels = _collect_recall_channels(
+            conn, anchor_id=anchor_id, candidate_ids=bwd_cands.keys()
+        )
         backward_items = _rank_candidates(
             bwd_cands,
             bwd_rels,
@@ -1505,6 +2081,8 @@ async def get_topic_recommendations(
             venue_config=venue_config,
             now=current_now,
             limit=limit,
+            intent_profile=intent_profile,
+            recall_channels=bwd_channels,
         )
         backward_chosen_ids = {item["paper"]["id"] for item in backward_items}
 
@@ -1514,6 +2092,9 @@ async def get_topic_recommendations(
             anchor_year=anchor_year,
             direction="forward",
             ctx=ctx,
+        )
+        fwd_channels = _collect_recall_channels(
+            conn, anchor_id=anchor_id, candidate_ids=fwd_cands.keys()
         )
         forward_items = _rank_candidates(
             fwd_cands,
@@ -1527,6 +2108,8 @@ async def get_topic_recommendations(
             now=current_now,
             limit=limit,
             avoid_paper_ids=backward_chosen_ids,
+            intent_profile=intent_profile,
+            recall_channels=fwd_channels,
         )
 
         q_rows = conn.execute(
@@ -1562,6 +2145,7 @@ async def get_topic_recommendations(
                 now=current_now,
                 limit=question_limit,
                 question=question,
+                intent_profile=intent_profile,
             )
             question_branches.append(
                 {
@@ -1615,6 +2199,7 @@ async def record_recommendation_feedback(
     direction: str,
     action: str,
     academic_client: AcademicClient | None = None,
+    llm_client: LLMClient | None = None,
     question_id: str | None = None,
     log_id: str | None = None,
     limit: int = 4,
@@ -1746,6 +2331,7 @@ async def record_recommendation_feedback(
             config_store=config_store,
             topic_id=topic_id,
             academic_client=academic_client,
+            llm_client=llm_client,
             limit=limit,
             question_limit=question_limit,
             include_logs=True,
@@ -1770,6 +2356,7 @@ async def create_question_branch(
     topic_id: str,
     text: str,
     academic_client: AcademicClient | None = None,
+    llm_client: LLMClient | None = None,
     anchor_paper_id: str | None = None,
     quote_snippet: str | None = None,
     direction: str = "both",
@@ -1831,13 +2418,26 @@ async def create_question_branch(
             ctx=ctx,
             question=question,
         )
-        q_tokens = extract_tokens(f"{cleaned_text} {cleaned_quote or ''}")
+        q_en_query = translate_question_to_english_query_sync(
+            cleaned_text,
+            cleaned_quote,
+            anchor_paper.get("title"),
+        )
+        q_tokens = extract_tokens(f"{cleaned_text} {cleaned_quote or ''}") | extract_tokens(q_en_query)
         matched_local = sum(
             1
             for p in local_cands.values()
             if _overlap_score(q_tokens, extract_tokens(p.get("title")), extract_tokens(p.get("abstract")))
             >= 0.25
         )
+
+    intent_profile = await resolve_topic_intent(
+        db=db,
+        topic_id=topic_id,
+        goal=ctx["topic"].get("goal"),
+        anchor_paper=anchor_paper,
+        llm_client=llm_client,
+    )
 
     if academic_client is not None and matched_local < limit:
         await _enrich_question_candidates(
@@ -1848,6 +2448,7 @@ async def create_question_branch(
             question=question,
             limit=limit,
             warnings=warnings,
+            llm_client=llm_client,
         )
 
     with db.connection() as conn:
@@ -1872,6 +2473,7 @@ async def create_question_branch(
             now=current_now,
             limit=limit,
             question=question,
+            intent_profile=intent_profile,
         )
         if q_items:
             _write_shown_logs(
@@ -2057,6 +2659,7 @@ async def switch_topic_anchor(
     topic_id: str,
     paper_id: str,
     academic_client: AcademicClient | None = None,
+    llm_client: LLMClient | None = None,
     fetch_citations: bool = True,
     limit: int = 4,
     question_limit: int = 3,
@@ -2127,13 +2730,14 @@ async def switch_topic_anchor(
 
         if ext_anchor and ext_anchor.openalex_id:
             edge_limit = settings.max_citations_per_side
+            ref_limit = max(edge_limit, 50)
             backward_ext: list[ExternalPaper] = []
             forward_ext: list[ExternalPaper] = []
             if ext_anchor.referenced_works:
                 try:
                     backward_ext = await academic_client.fetch_references(
                         ext_anchor.referenced_works,
-                        limit=edge_limit,
+                        limit=ref_limit,
                     )
                 except Exception as exc:
                     warnings.append(f"新锚点参考文献补全失败：{exc}")
@@ -2230,6 +2834,7 @@ async def switch_topic_anchor(
         config_store=config_store,
         topic_id=topic_id,
         academic_client=academic_client,
+        llm_client=llm_client,
         limit=limit,
         question_limit=question_limit,
         include_logs=True,
@@ -2343,6 +2948,9 @@ def get_topic_timeline(
             direction="backward",
             ctx=ctx,
         )
+        bwd_channels = _collect_recall_channels(
+            conn, anchor_id=anchor_id, candidate_ids=bwd_cands.keys()
+        )
         bwd_items = _rank_candidates(
             bwd_cands,
             bwd_rels,
@@ -2354,6 +2962,7 @@ def get_topic_timeline(
             venue_config=venue_config,
             now=current_now,
             limit=limit,
+            recall_channels=bwd_channels,
         )
         bwd_ids = {item["paper"]["id"] for item in bwd_items}
 
@@ -2363,6 +2972,9 @@ def get_topic_timeline(
             anchor_year=anchor_year,
             direction="forward",
             ctx=ctx,
+        )
+        fwd_channels = _collect_recall_channels(
+            conn, anchor_id=anchor_id, candidate_ids=fwd_cands.keys()
         )
         fwd_items = _rank_candidates(
             fwd_cands,
@@ -2376,6 +2988,7 @@ def get_topic_timeline(
             now=current_now,
             limit=limit,
             avoid_paper_ids=bwd_ids,
+            recall_channels=fwd_channels,
         )
 
         def _resolve_timeline_relation(
@@ -2406,6 +3019,8 @@ def get_topic_timeline(
                 "relation_type": _resolve_timeline_relation(item, rels, rel_fallback),
                 "score": item["score"],
                 "reason": item["reason"],
+                "recommendation_tier": item.get("recommendation_tier") or "primary",
+                "tier_reason": item.get("tier_reason"),
                 "co_citation_count": item["co_citation_count"],
                 "is_arxiv_frontier": item["is_arxiv_frontier"],
                 "frontier_protected": item["frontier_protected"],
@@ -2466,6 +3081,8 @@ def get_topic_timeline(
             "relation_type": "anchor",
             "score": None,
             "reason": "当前阅读锚点，脉络以此篇为中心向前后展开。",
+            "recommendation_tier": "primary",
+            "tier_reason": None,
             "co_citation_count": 0,
             "is_arxiv_frontier": False,
             "frontier_protected": False,

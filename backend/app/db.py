@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS topics (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     goal TEXT,
+    intent_profile TEXT,
     anchor_paper_id TEXT REFERENCES papers(id) ON DELETE SET NULL,
     created_at TEXT NOT NULL
 );
@@ -133,6 +134,10 @@ CREATE TABLE IF NOT EXISTS topic_tree_nodes (
     ),
     question_id TEXT REFERENCES research_questions(id) ON DELETE SET NULL,
     reason TEXT,
+    recommendation_tier TEXT NOT NULL DEFAULT 'primary' CHECK (
+        recommendation_tier IN ('primary', 'secondary')
+    ),
+    tier_reason TEXT,
     root_reached INTEGER NOT NULL DEFAULT 0 CHECK (root_reached IN (0, 1)),
     frontier_reached INTEGER NOT NULL DEFAULT 0 CHECK (frontier_reached IN (0, 1)),
     expanded_backward INTEGER NOT NULL DEFAULT 0 CHECK (expanded_backward IN (0, 1)),
@@ -196,6 +201,26 @@ def _ensure_papers_favorite_columns(conn: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_topic_intent_and_tree_tier_columns(conn: sqlite3.Connection) -> None:
+    topic_cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(topics)").fetchall()
+    }
+    if "intent_profile" not in topic_cols:
+        conn.execute("ALTER TABLE topics ADD COLUMN intent_profile TEXT")
+
+    node_cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(topic_tree_nodes)").fetchall()
+    }
+    if "recommendation_tier" not in node_cols:
+        conn.execute(
+            "ALTER TABLE topic_tree_nodes ADD COLUMN recommendation_tier TEXT NOT NULL DEFAULT 'primary'"
+        )
+    if "tier_reason" not in node_cols:
+        conn.execute("ALTER TABLE topic_tree_nodes ADD COLUMN tier_reason TEXT")
+
+
 def init_db(db_path: Path) -> Database:
     db = Database(db_path)
     db.init()
@@ -211,6 +236,7 @@ class Database:
         with self.connection() as conn:
             conn.executescript(SCHEMA_SQL)
             _ensure_papers_favorite_columns(conn)
+            _ensure_topic_intent_and_tree_tier_columns(conn)
 
     @contextmanager
     def connection(self) -> Iterator[sqlite3.Connection]:

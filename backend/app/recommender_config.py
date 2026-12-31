@@ -18,10 +18,10 @@ WEIGHT_FIELDS = (
 
 @dataclass
 class RecommenderWeights:
-    topic_relevance: float = 0.30
-    role_match: float = 0.20
-    citation_strength: float = 0.22
-    venue_weight: float = 0.16
+    topic_relevance: float = 0.48
+    role_match: float = 0.16
+    citation_strength: float = 0.14
+    venue_weight: float = 0.10
     time_fit: float = 0.12
 
     def __post_init__(self) -> None:

@@ -162,6 +162,7 @@ class VenueSettingsResponse(BaseModel):
 
 
 RecommendationDirection = Literal["backward", "forward", "question_branch"]
+RecommendationTier = Literal["primary", "secondary"]
 QuestionDirection = Literal["backward", "forward", "both"]
 QuestionStatus = Literal["open", "answered", "dismissed"]
 FeedbackAction = Literal[
@@ -257,6 +258,8 @@ class RecommendationItemOut(BaseModel):
     score: float
     score_breakdown: dict[str, Any] = Field(default_factory=dict)
     reason: str
+    recommendation_tier: RecommendationTier = "primary"
+    tier_reason: str | None = None
     log_id: str | None = None
     question_id: str | None = None
     is_arxiv_frontier: bool = False
@@ -333,6 +336,8 @@ class TimelineNodeOut(BaseModel):
     relation_type: str
     score: float | None = None
     reason: str | None = None
+    recommendation_tier: RecommendationTier = "primary"
+    tier_reason: str | None = None
     co_citation_count: int = 0
     is_arxiv_frontier: bool = False
     frontier_protected: bool = False
@@ -612,6 +617,8 @@ class TopicTreeNodeOut(BaseModel):
     direction: TreeNodeDirection | None = None
     question_id: str | None = None
     reason: str | None = None
+    recommendation_tier: RecommendationTier = "primary"
+    tier_reason: str | None = None
     root_reached: bool = False
     frontier_reached: bool = False
     expanded_backward: bool = False
@@ -707,6 +714,8 @@ class HomeSuggestionItemOut(BaseModel):
     direction: str
     node_role: TreeNodeRole
     reason: str
+    recommendation_tier: RecommendationTier = "primary"
+    tier_reason: str | None = None
     year: int | None = None
     venue: str | None = None
     is_favorite: bool = False

@@ -17,12 +17,15 @@ from app.db import (
     utc_now_iso,
 )
 from app.identifiers import is_dedupable_title_key, normalize_title_key
+from app.llm import LLMClient
 from app.recommender_config import RecommenderConfigStore
+from app.services.intent_service import resolve_topic_intent
 from app.services.pdf_service import digest_cache_path
 from app.services.recommendation_service import (
     _SURVEY_RE,
     _collect_identity_sets,
     _collect_local_candidates,
+    _collect_recall_channels,
     _enrich_forward_frontier,
     _external_to_paper_record,
     _format_paper_out,
@@ -30,6 +33,7 @@ from app.services.recommendation_service import (
     _paper_matches_identity,
     _rank_candidates,
     _serialize_reading_state,
+    enrich_intent_candidates,
     is_survey_paper,
 )
 from app.venues import load_venue_config
@@ -89,6 +93,8 @@ def _upsert_tree_node(
     direction: str | None = None,
     question_id: str | None = None,
     reason: str | None = None,
+    recommendation_tier: str = "primary",
+    tier_reason: str | None = None,
     force_role: bool = False,
     force_status: bool = False,
     now_iso: str | None = None,
@@ -99,6 +105,7 @@ def _upsert_tree_node(
     Never duplicates a node with the same (topic_id, paper_id).
     """
     ts = now_iso or utc_now_iso()
+    norm_tier = "secondary" if recommendation_tier == "secondary" else "primary"
     existing = conn.execute(
         "SELECT * FROM topic_tree_nodes WHERE topic_id = ? AND paper_id = ?",
         (topic_id, paper_id),
@@ -109,10 +116,10 @@ def _upsert_tree_node(
             """
             INSERT INTO topic_tree_nodes (
                 topic_id, paper_id, node_role, status, discovered_from_paper_id,
-                direction, question_id, reason,
+                direction, question_id, reason, recommendation_tier, tier_reason,
                 root_reached, frontier_reached, expanded_backward, expanded_forward,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
             """,
             (
                 topic_id,
@@ -123,6 +130,8 @@ def _upsert_tree_node(
                 direction,
                 question_id,
                 reason,
+                "primary" if node_role in ("current_anchor", "history_anchor") else norm_tier,
+                None if node_role in ("current_anchor", "history_anchor") else tier_reason,
                 ts,
                 ts,
             ),
@@ -149,6 +158,21 @@ def _upsert_tree_node(
     if force_role and reason:
         final_reason = reason
 
+    existing_tier = existing["recommendation_tier"] or "primary"
+    existing_tier_reason = existing["tier_reason"]
+    if final_role in ("current_anchor", "history_anchor"):
+        final_tier = "primary"
+        final_tier_reason = None
+    elif existing_tier == "primary" and existing_tier_reason:
+        final_tier = "primary"
+        final_tier_reason = existing_tier_reason
+    elif norm_tier == "primary" and tier_reason:
+        final_tier = "primary"
+        final_tier_reason = tier_reason
+    else:
+        final_tier = existing_tier if existing_tier_reason else norm_tier
+        final_tier_reason = existing_tier_reason or tier_reason
+
     conn.execute(
         """
         UPDATE topic_tree_nodes
@@ -158,6 +182,8 @@ def _upsert_tree_node(
             direction = ?,
             question_id = ?,
             reason = ?,
+            recommendation_tier = ?,
+            tier_reason = ?,
             updated_at = ?
         WHERE topic_id = ? AND paper_id = ?
         """,
@@ -168,6 +194,8 @@ def _upsert_tree_node(
             final_direction,
             final_question_id,
             final_reason,
+            final_tier,
+            final_tier_reason,
             ts,
             topic_id,
             paper_id,
@@ -336,8 +364,9 @@ async def _ensure_external_citations_for_node(
     limit: int,
     now: datetime,
     warnings: list[str],
+    intent_profile: dict[str, Any] | None = None,
 ) -> bool:
-    """Fetch external references/citations/frontier for a node when local candidates are sparse."""
+    """Fetch external references/citations/intent/frontier for a node when local candidates are sparse."""
     paper_id = paper["id"]
     ext_node: ExternalPaper | None = None
     try:
@@ -356,6 +385,7 @@ async def _ensure_external_citations_for_node(
 
     fetched_any = False
     edge_limit = max(limit * 3, min(settings.max_citations_per_side, 12))
+    ref_limit = max(edge_limit, 50)
     backward_ext: list[ExternalPaper] = []
     forward_ext: list[ExternalPaper] = []
 
@@ -364,7 +394,7 @@ async def _ensure_external_citations_for_node(
             try:
                 backward_ext = await academic_client.fetch_references(
                     ext_node.referenced_works,
-                    limit=edge_limit,
+                    limit=ref_limit,
                 )
             except Exception as exc:
                 warnings.append(f"参考文献补全失败：{exc}")
@@ -456,6 +486,21 @@ async def _ensure_external_citations_for_node(
                     )
             fetched_any = bool(backward_ext or forward_ext)
 
+    if intent_profile:
+        added_intent = await enrich_intent_candidates(
+            db=db,
+            academic_client=academic_client,
+            venue_config=venue_config,
+            anchor_paper=paper,
+            intent_profile=intent_profile,
+            direction=direction,
+            now=now,
+            limit=limit,
+            warnings=warnings,
+        )
+        if added_intent > 0:
+            fetched_any = True
+
     if direction in ("forward", "both") and len(forward_ext) < limit:
         await _enrich_forward_frontier(
             db=db,
@@ -466,6 +511,7 @@ async def _ensure_external_citations_for_node(
             now=now,
             limit=limit,
             warnings=warnings,
+            intent_profile=intent_profile,
         )
 
     return fetched_any
@@ -484,6 +530,7 @@ def _grow_direction_locally(
     now: datetime,
     avoid_paper_ids: set[str] | None = None,
     now_iso: str | None = None,
+    intent_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Grow one direction ('backward' or 'forward') from source_paper using local citation_edges."""
     ts = now_iso or utc_now_iso()
@@ -541,6 +588,9 @@ def _grow_direction_locally(
         )
     }
     fresh_rels = {pid: rels.get(pid, set()) for pid in fresh_cands}
+    recall_channels = _collect_recall_channels(
+        conn, anchor_id=source_id, candidate_ids=fresh_cands.keys()
+    )
 
     config = config_store.get()
     ranked = _rank_candidates(
@@ -554,6 +604,8 @@ def _grow_direction_locally(
         venue_config=venue_config,
         now=now,
         limit=limit,
+        intent_profile=intent_profile,
+        recall_channels=recall_channels,
     )
 
     added_node_ids: list[str] = []
@@ -570,6 +622,8 @@ def _grow_direction_locally(
             discovered_from_paper_id=source_id,
             direction=direction,
             reason=item["reason"],
+            recommendation_tier=item.get("recommendation_tier") or "primary",
+            tier_reason=item.get("tier_reason"),
             now_iso=ts,
         )
         if final_status == "hidden":
@@ -636,6 +690,7 @@ def seed_topic_tree(
     backward_limit: int = 4,
     forward_limit: int = 4,
     now: datetime | None = None,
+    intent_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Initialize (or re-anchor with seed) the persistent DAG tree for a topic using local citations."""
     current_now = now or datetime.now(timezone.utc)
@@ -683,6 +738,7 @@ def seed_topic_tree(
             venue_config=venue_config,
             now=current_now,
             now_iso=ts,
+            intent_profile=intent_profile,
         )
         fwd_res = _grow_direction_locally(
             conn,
@@ -696,6 +752,7 @@ def seed_topic_tree(
             now=current_now,
             avoid_paper_ids=set(bwd_res["selected_ids"]),
             now_iso=ts,
+            intent_profile=intent_profile,
         )
 
     return {
@@ -871,6 +928,8 @@ def sync_anchor_switch_to_tree(
                         discovered_from_paper_id=new_anchor_id,
                         direction=dir_key,
                         reason=item.get("reason"),
+                        recommendation_tier=item.get("recommendation_tier") or "primary",
+                        tier_reason=item.get("tier_reason"),
                         now_iso=ts,
                     )
                     if final_status == "hidden":
@@ -969,6 +1028,7 @@ async def switch_anchor_preserving_tree(
     topic_id: str,
     paper_id: str,
     academic_client: AcademicClient | None = None,
+    llm_client: LLMClient | None = None,
     fetch_citations: bool = True,
     backward_limit: int = 4,
     forward_limit: int = 4,
@@ -1025,6 +1085,14 @@ async def switch_anchor_preserving_tree(
             (paper_id,),
         ).fetchone()["cnt"]
 
+    intent_profile = await resolve_topic_intent(
+        db=db,
+        topic_id=topic_id,
+        goal=topic_goal,
+        anchor_paper=new_anchor,
+        llm_client=llm_client,
+    )
+
     if fetch_citations and cached_edges == 0 and academic_client is not None:
         await _ensure_external_citations_for_node(
             db=db,
@@ -1037,6 +1105,7 @@ async def switch_anchor_preserving_tree(
             limit=max(backward_limit, forward_limit),
             now=current_now,
             warnings=warnings,
+            intent_profile=intent_profile,
         )
 
     sync_res = sync_anchor_switch_to_tree(
@@ -1074,6 +1143,7 @@ async def expand_tree_node(
     direction: str = "both",
     limit: int = 3,
     academic_client: AcademicClient | None = None,
+    llm_client: LLMClient | None = None,
     fetch_external: bool = True,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -1138,6 +1208,14 @@ async def expand_tree_node(
                     need_external = True
                     break
 
+    intent_profile = await resolve_topic_intent(
+        db=db,
+        topic_id=topic_id,
+        goal=topic_goal,
+        anchor_paper=source_paper,
+        llm_client=llm_client,
+    )
+
     if need_external and academic_client is not None:
         await _ensure_external_citations_for_node(
             db=db,
@@ -1150,6 +1228,7 @@ async def expand_tree_node(
             limit=limit,
             now=current_now,
             warnings=warnings,
+            intent_profile=intent_profile,
         )
 
     added_node_ids: list[str] = []
@@ -1177,6 +1256,7 @@ async def expand_tree_node(
                 venue_config=venue_config,
                 now=current_now,
                 now_iso=ts,
+                intent_profile=intent_profile,
             )
             added_node_ids.extend(bwd_res["added_node_ids"])
             added_edges_count += bwd_res["added_edges_count"]
@@ -1196,6 +1276,7 @@ async def expand_tree_node(
                 now=current_now,
                 avoid_paper_ids=bwd_selected,
                 now_iso=ts,
+                intent_profile=intent_profile,
             )
             added_node_ids.extend(fwd_res["added_node_ids"])
             added_edges_count += fwd_res["added_edges_count"]
@@ -1239,6 +1320,7 @@ async def apply_tree_node_action(
     action: str,
     refill: bool = True,
     academic_client: AcademicClient | None = None,
+    llm_client: LLMClient | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Perform an action on a persistent tree node: set_anchor | hide | restore."""
@@ -1257,6 +1339,7 @@ async def apply_tree_node_action(
             topic_id=topic_id,
             paper_id=paper_id,
             academic_client=academic_client,
+            llm_client=llm_client,
             fetch_citations=True,
             now=current_now,
         )
@@ -1446,6 +1529,8 @@ def sync_question_branch_to_tree(
                 direction="question",
                 question_id=question_id,
                 reason=reason,
+                recommendation_tier=item.get("recommendation_tier") or "primary",
+                tier_reason=item.get("tier_reason"),
                 now_iso=ts,
             )
             if final_status == "hidden":
@@ -1654,6 +1739,8 @@ def get_topic_tree(
                 "direction": row["direction"],
                 "question_id": row["question_id"],
                 "reason": row["reason"],
+                "recommendation_tier": row["recommendation_tier"] or "primary",
+                "tier_reason": row["tier_reason"],
                 "root_reached": bool(row["root_reached"]),
                 "frontier_reached": bool(row["frontier_reached"]),
                 "expanded_backward": bool(row["expanded_backward"]),
@@ -1943,8 +2030,8 @@ def get_home_overview(
         t_obj = topics_by_id.get(tid)
         t_name = t_obj["name"] if t_obj else ""
 
-        # Prefer unread 'candidate' / 'question_leaf' nodes ordered by venue_tier & citation_count
-        scored_nodes: list[tuple[int, float, int, sqlite3.Row, dict[str, Any], str | None]] = []
+        # Strictly prioritize unread 'primary' main-track candidates before any 'secondary' component
+        scored_nodes: list[tuple[int, int, float, int, sqlite3.Row, dict[str, Any], str | None]] = []
         for n in t_nodes:
             pid = n["paper_id"]
             if pid in seen_sugg_ids or pid not in papers_by_id:
@@ -1956,10 +2043,13 @@ def get_home_overview(
             if st in ("mastered", "skimmed", "deferred"):
                 continue
             paper = papers_by_id[pid]
-            priority = 2 if n["node_role"] == "candidate" else 1
+            node_tier = (n["recommendation_tier"] or "primary")
+            tier_priority = 2 if node_tier == "primary" else 1
+            role_priority = 2 if n["node_role"] == "candidate" else 1
             scored_nodes.append(
                 (
-                    priority,
+                    tier_priority,
+                    role_priority,
                     float(paper.get("venue_tier") or 0.0),
                     int(paper.get("citation_count") or 0),
                     n,
@@ -1968,8 +2058,8 @@ def get_home_overview(
                 )
             )
 
-        scored_nodes.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        for _, _, _, n, paper, st in scored_nodes:
+        scored_nodes.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+        for _, _, _, _, n, paper, st in scored_nodes:
             pid = paper["id"]
             seen_sugg_ids.add(pid)
             has_digest, _ = _read_digest_cache_meta(cache_dir, pid)
@@ -1981,6 +2071,8 @@ def get_home_overview(
                     "direction": n["direction"] or "forward",
                     "node_role": n["node_role"],
                     "reason": n["reason"] or "与当前脉络紧密相关的延伸文献。",
+                    "recommendation_tier": n["recommendation_tier"] or "primary",
+                    "tier_reason": n["tier_reason"],
                     "year": paper.get("year"),
                     "venue": paper.get("venue"),
                     "is_favorite": bool(paper.get("is_favorite", False)),

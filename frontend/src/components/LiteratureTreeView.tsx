@@ -2284,12 +2284,10 @@ export function LiteratureTreeView({
             const statusBilingual = formatReadingStatusBilingual(node.reading_status);
             const roleBilingual = formatTreeNodeRoleBilingual(role);
             const titleZh = resolveNodeTitleZh(node, titleZhOverrides);
-            const showEnglishOnHover = Boolean(titleZh && isHovered);
-            const displayedTitle = showEnglishOnHover
-              ? node.paper.title
-              : (titleZh ?? node.paper.title);
+            const showBilingualOnHover = Boolean(titleZh && isHovered);
+            const primaryDisplayTitle = titleZh ?? node.paper.title;
             const titleTooltip = titleZh
-              ? `${node.paper.title}（悬停查看英文原名，单击锁定关系，双击进入精读）`
+              ? `${titleZh}\n${node.paper.title}（单击锁定关系，双击进入精读）`
               : `${node.paper.title}（单击锁定关系，双击进入精读）`;
             const fav = resolveFavorite(node.paper, favoriteOverrides);
             const questionText = node.question_id
@@ -2353,7 +2351,9 @@ export function LiteratureTreeView({
                   left: pn.x,
                   top: pn.y,
                   width: pn.w,
-                  height: pn.h,
+                  height: showBilingualOnHover ? "auto" : pn.h,
+                  minHeight: pn.h,
+                  zIndex: showBilingualOnHover ? 30 : isSelected ? 20 : undefined,
                   opacity: isDimmed
                     ? isHovered
                       ? 0.65
@@ -2383,7 +2383,11 @@ export function LiteratureTreeView({
                   e.stopPropagation();
                   onOpenPaper(node.paper);
                 }}
-                className={`group absolute rounded-lg px-3.5 py-2.5 flex flex-col justify-between transition-[opacity,border-color,box-shadow,background-color] duration-200 cursor-pointer ${cardSurfaceClass} ${relationRingClass}`}
+                className={`group absolute rounded-lg px-3.5 py-2.5 flex flex-col justify-between transition-[opacity,border-color,box-shadow,background-color] duration-200 cursor-pointer ${
+                  showBilingualOnHover
+                    ? "gap-2 shadow-[0_10px_28px_rgba(27,26,24,0.12)]"
+                    : ""
+                } ${cardSurfaceClass} ${relationRingClass}`}
               >
                 {/* Quiet tucked bilingual endpoint badges along top edge so channels remain unobstructed */}
                 {node.root_reached && (
@@ -2410,27 +2414,33 @@ export function LiteratureTreeView({
                   </span>
                 )}
 
-                {/* Title row + quiet FavoriteButton (default Chinese title, hover switches to English original) */}
+                {/* Title row + quiet FavoriteButton (default Chinese title; hover shows Chinese + English together) */}
                 <div className="flex items-start justify-between gap-2 min-w-0">
-                  <div
-                    title={titleTooltip}
-                    className={`text-left leading-[1.35] line-clamp-2 transition-colors ${
-                      isCurrentAnchor
-                        ? "font-paper-serif text-[13.5px] font-medium text-[#1B1A18]"
-                        : isHistoryAnchor
-                          ? "font-paper-serif text-[13px] font-medium text-[#1B1A18]"
-                          : isSecondaryCandidate
-                            ? read
-                              ? "font-paper-serif text-[12px] font-normal text-[#8C877E]"
-                              : "font-paper-serif text-[12px] font-normal text-[#5C5852]"
-                            : isQuestionLeaf
-                              ? "font-paper-serif text-[12px] text-[#3A3733]"
-                              : read
-                                ? "font-paper-serif text-[12.5px] text-[#7A756D]"
-                                : "font-paper-serif text-[12.5px] font-medium text-[#2A2825]"
-                    }`}
-                  >
-                    {displayedTitle}
+                  <div className="min-w-0 flex-1" title={titleTooltip}>
+                    <div
+                      className={`text-left leading-[1.35] line-clamp-2 transition-colors ${
+                        isCurrentAnchor
+                          ? "font-paper-serif text-[13.5px] font-medium text-[#1B1A18]"
+                          : isHistoryAnchor
+                            ? "font-paper-serif text-[13px] font-medium text-[#1B1A18]"
+                            : isSecondaryCandidate
+                              ? read
+                                ? "font-paper-serif text-[12px] font-normal text-[#8C877E]"
+                                : "font-paper-serif text-[12px] font-normal text-[#5C5852]"
+                              : isQuestionLeaf
+                                ? "font-paper-serif text-[12px] text-[#3A3733]"
+                                : read
+                                  ? "font-paper-serif text-[12.5px] text-[#7A756D]"
+                                  : "font-paper-serif text-[12.5px] font-medium text-[#2A2825]"
+                      }`}
+                    >
+                      {primaryDisplayTitle}
+                    </div>
+                    {showBilingualOnHover && (
+                      <p className="mt-1 text-left text-[10.5px] leading-[1.35] font-normal text-[#7A756D] line-clamp-2">
+                        {node.paper.title}
+                      </p>
+                    )}
                   </div>
 
                   <div className="shrink-0 pt-0.5">

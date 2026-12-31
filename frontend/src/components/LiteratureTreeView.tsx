@@ -14,9 +14,11 @@ import {
   formatBilingualText,
   formatEdgeRelationBilingual,
   formatReadingStatusBilingual,
+  formatTierReasonBilingual,
   formatTreeNodeRoleBilingual,
   formatYearVenue,
   isReadStatus,
+  isSecondaryTier,
   TREE_DIRECTION_BILINGUAL,
   TREE_ENDPOINT_BILINGUAL,
   type BilingualLabel,
@@ -159,6 +161,7 @@ interface PositionedEdge {
   dashed: boolean;
   isMainSpine: boolean;
   isQuestion: boolean;
+  isSecondary: boolean;
 }
 
 interface LiteratureTreeViewProps {
@@ -332,6 +335,7 @@ export function LiteratureTreeView({
 }: LiteratureTreeViewProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
 
+  const [primaryOnly, setPrimaryOnly] = useState(false);
   const [collapseUnreadBranches, setCollapseUnreadBranches] = useState(false);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -467,12 +471,44 @@ export function LiteratureTreeView({
     return map;
   }, [tree?.questions]);
 
-  // Compute visible nodes (with optional collapse of unread peripheral branches)
-  const { visibleNodes, collapsedCount } = useMemo(() => {
-    if (!tree) return { visibleNodes: [] as TopicTreeNode[], collapsedCount: 0 };
+  // Compute visible nodes (with optional primary-only focus and collapse of unread peripheral branches)
+  const { visibleNodes, collapsedCount, hiddenSecondaryCount } = useMemo(() => {
+    if (!tree) {
+      return {
+        visibleNodes: [] as TopicTreeNode[],
+        collapsedCount: 0,
+        hiddenSecondaryCount: 0,
+      };
+    }
     const activeNodes = tree.nodes.filter((n) => n.status === "active");
+
+    let filteredNodes = activeNodes;
+    let secondaryHidden = 0;
+    if (primaryOnly) {
+      filteredNodes = activeNodes.filter((n) => {
+        if (!isSecondaryTier(n.recommendation_tier)) return true;
+        if (n.node_role === "current_anchor" || n.node_role === "history_anchor") {
+          return true;
+        }
+        if (n.paper_id === activePaperId) return true;
+        if (
+          n.reading_status === "mastered" ||
+          n.reading_status === "skimmed" ||
+          n.reading_status === "reading"
+        ) {
+          return true;
+        }
+        secondaryHidden += 1;
+        return false;
+      });
+    }
+
     if (!collapseUnreadBranches) {
-      return { visibleNodes: activeNodes, collapsedCount: 0 };
+      return {
+        visibleNodes: filteredNodes,
+        collapsedCount: 0,
+        hiddenSecondaryCount: secondaryHidden,
+      };
     }
 
     const directAnchorNeighborIds = new Set<string>();
@@ -485,14 +521,14 @@ export function LiteratureTreeView({
           directAnchorNeighborIds.add(edge.source_paper_id);
         }
       }
-      for (const node of activeNodes) {
+      for (const node of filteredNodes) {
         if (node.discovered_from_paper_id === currentAnchorId) {
           directAnchorNeighborIds.add(node.paper_id);
         }
       }
     }
 
-    const kept = activeNodes.filter((n) => {
+    const kept = filteredNodes.filter((n) => {
       if (n.node_role === "current_anchor" || n.node_role === "history_anchor") {
         return true;
       }
@@ -512,16 +548,26 @@ export function LiteratureTreeView({
 
     return {
       visibleNodes: kept,
-      collapsedCount: Math.max(0, activeNodes.length - kept.length),
+      collapsedCount: Math.max(0, filteredNodes.length - kept.length),
+      hiddenSecondaryCount: secondaryHidden,
     };
   }, [
     tree,
+    primaryOnly,
     collapseUnreadBranches,
     currentAnchorId,
     activePaperId,
     selectedId,
     highlightedSet,
   ]);
+
+  // Clear locked selection if the selected secondary node was just filtered out
+  useEffect(() => {
+    if (!selectedId) return;
+    if (!visibleNodes.some((n) => n.paper_id === selectedId)) {
+      setSelectedId(null);
+    }
+  }, [selectedId, visibleNodes]);
 
   // Year-column layered DAG layout with directed chronological flow & corridor routing
   const layout = useMemo(() => {
@@ -924,6 +970,7 @@ export function LiteratureTreeView({
       dashed: boolean;
       isMainSpine: boolean;
       isQuestion: boolean;
+      isSecondary: boolean;
     }
 
     const draftEdges: DraftEdge[] = [];
@@ -981,6 +1028,16 @@ export function LiteratureTreeView({
           fromPos.node.node_role === "history_anchor") &&
         (toPos.node.node_role === "current_anchor" ||
           toPos.node.node_role === "history_anchor");
+      const fromIsSecondaryCandidate =
+        (fromPos.node.node_role === "candidate" ||
+          fromPos.node.node_role === "question_leaf") &&
+        isSecondaryTier(fromPos.node.recommendation_tier);
+      const toIsSecondaryCandidate =
+        (toPos.node.node_role === "candidate" ||
+          toPos.node.node_role === "question_leaf") &&
+        isSecondaryTier(toPos.node.recommendation_tier);
+      const isSecondary =
+        !bothAnchors && (fromIsSecondaryCandidate || toIsSecondaryCandidate);
       const dashed =
         isQuestion ||
         edge.relationType === "co_citation" ||
@@ -1106,6 +1163,7 @@ export function LiteratureTreeView({
         dashed,
         isMainSpine: bothAnchors,
         isQuestion,
+        isSecondary,
       });
     }
 
@@ -1157,6 +1215,7 @@ export function LiteratureTreeView({
         dashed: de.dashed,
         isMainSpine: de.isMainSpine,
         isQuestion: de.isQuestion,
+        isSecondary: de.isSecondary,
       };
     });
 
@@ -1784,6 +1843,21 @@ export function LiteratureTreeView({
 
           <button
             type="button"
+            onClick={() => setPrimaryOnly((v) => !v)}
+            className={`px-2.5 py-1 text-[12px] rounded-md border transition-colors ${
+              primaryOnly
+                ? "bg-[#EFECE5] border-[#CFC9BE] text-[#1B1A18] font-medium"
+                : "bg-transparent border-transparent text-[#6E6A63] hover:text-[#1B1A18] hover:bg-[#F2EFE8]"
+            }`}
+            title="隐藏未读的次要前置组件与跨领域方法，专注研究主线"
+          >
+            {primaryOnly
+              ? `仅看主线${hiddenSecondaryCount > 0 ? ` (已藏 ${hiddenSecondaryCount})` : ""}`
+              : "仅看主线"}
+          </button>
+
+          <button
+            type="button"
             onClick={() => setCollapseUnreadBranches((v) => !v)}
             className={`px-2.5 py-1 text-[12px] rounded-md border transition-colors ${
               collapseUnreadBranches
@@ -2059,7 +2133,9 @@ export function LiteratureTreeView({
                 ? 2.1
                 : edge.isMainSpine
                   ? 1.7
-                  : 1.35;
+                  : edge.isSecondary
+                    ? 1.15
+                    : 1.35;
 
               const markerEnd = isUpstream
                 ? "url(#tree-arrow-upstream)"
@@ -2069,7 +2145,13 @@ export function LiteratureTreeView({
                     ? "url(#tree-arrow-spine)"
                     : "url(#tree-arrow-default)";
 
-              const edgeOpacity = hasFocus ? (isFocusedEdge ? 1 : 0.18) : 0.92;
+              const edgeOpacity = hasFocus
+                ? isFocusedEdge
+                  ? 1
+                  : 0.16
+                : edge.isSecondary
+                  ? 0.55
+                  : 0.92;
 
               return (
                 <path
@@ -2080,11 +2162,13 @@ export function LiteratureTreeView({
                   strokeWidth={strokeWidth}
                   strokeOpacity={edgeOpacity}
                   strokeDasharray={
-                    edge.isQuestion
-                      ? "3.5 4"
-                      : edge.dashed
-                        ? "5.5 4"
-                        : undefined
+                    edge.isSecondary
+                      ? "2 4"
+                      : edge.isQuestion
+                        ? "3.5 4"
+                        : edge.dashed
+                          ? "5.5 4"
+                          : undefined
                   }
                   markerEnd={markerEnd}
                   className="transition-[stroke,stroke-opacity,stroke-width] duration-200"
@@ -2101,6 +2185,13 @@ export function LiteratureTreeView({
             const isHistoryAnchor = role === "history_anchor";
             const isCandidate = role === "candidate";
             const isQuestionLeaf = role === "question_leaf";
+            const isSecondaryCandidate =
+              (isCandidate || isQuestionLeaf) &&
+              isSecondaryTier(node.recommendation_tier);
+            const tierReasonBilingual = formatTierReasonBilingual(
+              node.tier_reason,
+              node.recommendation_tier,
+            );
             const isReadingNow = node.paper_id === activePaperId;
             const isSelected = selectedId === node.paper_id;
             const isHovered = hoveredId === node.paper_id;
@@ -2133,6 +2224,10 @@ export function LiteratureTreeView({
               cardSurfaceClass = isSelected
                 ? "bg-[#FFFDF9] border-[1.5px] border-[#1B1A18] shadow-[0_8px_20px_rgba(27,26,24,0.09)]"
                 : "bg-[#FFFDF9] border border-[#8C877E] hover:border-[#4C4943] shadow-[0_2px_10px_rgba(27,26,24,0.04)]";
+            } else if (isSecondaryCandidate) {
+              cardSurfaceClass = isSelected
+                ? "bg-[#F9F7F2] border-[1.5px] border-dotted border-[#7A756D] shadow-[0_6px_16px_rgba(27,26,24,0.06)]"
+                : "bg-[#F4F2EC]/80 border border-dotted border-[#D4CFC6] hover:bg-[#FAF9F6] hover:border-[#9B968D]";
             } else if (isQuestionLeaf) {
               cardSurfaceClass = isSelected
                 ? "bg-[#FFFDF9] border-[1.5px] border-dashed border-[#4C4943] shadow-[0_6px_16px_rgba(27,26,24,0.08)]"
@@ -2168,7 +2263,19 @@ export function LiteratureTreeView({
                   top: pn.y,
                   width: pn.w,
                   height: pn.h,
-                  opacity: isDimmed ? (isHovered ? 0.65 : 0.22) : 1,
+                  opacity: isDimmed
+                    ? isHovered
+                      ? 0.65
+                      : 0.22
+                    : isSecondaryCandidate
+                      ? isSelected ||
+                        isHovered ||
+                        isFocusedCenter ||
+                        isUpstreamNeighbor ||
+                        isDownstreamNeighbor
+                        ? 1
+                        : 0.78
+                      : 1,
                 }}
                 onMouseEnter={() => setHoveredId(node.paper_id)}
                 onMouseLeave={() =>
@@ -2221,11 +2328,15 @@ export function LiteratureTreeView({
                         ? "font-paper-serif text-[13.5px] font-medium text-[#1B1A18]"
                         : isHistoryAnchor
                           ? "font-paper-serif text-[13px] font-medium text-[#1B1A18]"
-                          : isQuestionLeaf
-                            ? "font-paper-serif text-[12px] text-[#3A3733]"
-                            : read
-                              ? "font-paper-serif text-[12.5px] text-[#7A756D]"
-                              : "font-paper-serif text-[12.5px] font-medium text-[#2A2825]"
+                          : isSecondaryCandidate
+                            ? read
+                              ? "font-paper-serif text-[12px] font-normal text-[#8C877E]"
+                              : "font-paper-serif text-[12px] font-normal text-[#5C5852]"
+                            : isQuestionLeaf
+                              ? "font-paper-serif text-[12px] text-[#3A3733]"
+                              : read
+                                ? "font-paper-serif text-[12.5px] text-[#7A756D]"
+                                : "font-paper-serif text-[12.5px] font-medium text-[#2A2825]"
                     }`}
                   >
                     {node.paper.title}
@@ -2272,20 +2383,23 @@ export function LiteratureTreeView({
                             ? { zh: "在读", en: "Reading" }
                             : statusBilingual
                               ? statusBilingual
-                              : roleBilingual;
+                              : isSecondaryCandidate && tierReasonBilingual
+                                ? tierReasonBilingual
+                                : roleBilingual;
                       if (!badge) return null;
                       const badgeTone = isUpstreamNeighbor
                         ? "text-[#8C5A3C]"
                         : isDownstreamNeighbor
                           ? "text-[#3C5E73]"
                           : "text-[#8C877E]";
+                      const badgeEn = badge.compactEn ?? badge.en;
                       return (
                         <span
                           className={`shrink-0 max-w-[132px] truncate text-[10px] ${badgeTone}`}
                           title={formatBilingualText(badge)}
                         >
                           {badge.zh}
-                          <span className="text-[9px] opacity-75"> · {badge.en}</span>
+                          <span className="text-[9px] opacity-75"> · {badgeEn}</span>
                         </span>
                       );
                     })()}
@@ -2421,13 +2535,35 @@ export function LiteratureTreeView({
                     const statusBi = formatReadingStatusBilingual(
                       inspectedNode.reading_status,
                     );
+                    const inspectedIsSecondary =
+                      (inspectedNode.node_role === "candidate" ||
+                        inspectedNode.node_role === "question_leaf") &&
+                      isSecondaryTier(inspectedNode.recommendation_tier);
+                    const inspectedTierBi = formatTierReasonBilingual(
+                      inspectedNode.tier_reason,
+                      inspectedNode.recommendation_tier,
+                    );
                     return (
                       <span className="truncate">
-                        <span className="text-[#5C5852]">{roleBi.zh}</span>
-                        <span className="text-[10.5px] text-[#9E988E]">
-                          {" "}
-                          · {roleBi.en}
-                        </span>
+                        {inspectedIsSecondary ? (
+                          <>
+                            <span className="text-[#5C5852]">
+                              次要推荐 · {inspectedTierBi?.zh ?? "拓展参考"}
+                            </span>
+                            <span className="text-[10.5px] text-[#9E988E]">
+                              {" "}
+                              · {inspectedTierBi?.compactEn ?? inspectedTierBi?.en ?? "Secondary"}
+                            </span>
+                          </>
+                        ) : (
+                          <>
+                            <span className="text-[#5C5852]">{roleBi.zh}</span>
+                            <span className="text-[10.5px] text-[#9E988E]">
+                              {" "}
+                              · {roleBi.en}
+                            </span>
+                          </>
+                        )}
                         {statusBi && (
                           <>
                             <span className="mx-1.5 text-[#D4CFC6]">/</span>
@@ -2616,6 +2752,13 @@ export function LiteratureTreeView({
                 <span>
                   待看
                   <span className="text-[10px] text-[#9E988E]"> · Candidate</span>
+                </span>
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-block w-3 h-2.5 rounded-[2px] bg-[#F4F2EC] border border-dotted border-[#C7C2B8] opacity-80" />
+                <span>
+                  次要推荐
+                  <span className="text-[10px] text-[#9E988E]"> · Secondary</span>
                 </span>
               </span>
               <span className="text-[#D4CFC6]" aria-hidden="true">

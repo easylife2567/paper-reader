@@ -10,6 +10,8 @@ export type RecommendationDirection =
   | "forward"
   | "question_branch";
 
+export type RecommendationTier = "primary" | "secondary";
+
 export type QuestionDirection = "backward" | "forward" | "both";
 export type QuestionStatus = "open" | "answered" | "dismissed";
 
@@ -169,6 +171,8 @@ export interface RecommendationItem {
   score: number;
   score_breakdown: Record<string, unknown>;
   reason: string;
+  recommendation_tier?: RecommendationTier;
+  tier_reason?: string | null;
   log_id: string | null;
   question_id: string | null;
   is_arxiv_frontier: boolean;
@@ -213,6 +217,8 @@ export interface TimelineNode {
   relation_type: string;
   score: number | null;
   reason: string | null;
+  recommendation_tier?: RecommendationTier;
+  tier_reason?: string | null;
   co_citation_count: number;
   is_arxiv_frontier: boolean;
   frontier_protected: boolean;
@@ -464,6 +470,8 @@ export interface TopicTreeNode {
   direction: TreeNodeDirection | null;
   question_id: string | null;
   reason: string | null;
+  recommendation_tier?: RecommendationTier;
+  tier_reason?: string | null;
   root_reached: boolean;
   frontier_reached: boolean;
   expanded_backward: boolean;
@@ -544,6 +552,8 @@ export interface HomeSuggestionItem {
   direction: string;
   node_role: TreeNodeRole;
   reason: string;
+  recommendation_tier?: RecommendationTier;
+  tier_reason?: string | null;
   year: number | null;
   venue: string | null;
   is_favorite: boolean;

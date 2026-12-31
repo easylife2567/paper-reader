@@ -4,6 +4,7 @@ import {
   formatAuthors,
   formatReadingStatus,
   formatYearVenue,
+  isSecondaryTier,
 } from "../lib/format";
 import type {
   HomeOverview,
@@ -142,6 +143,9 @@ export function HomeView({
     const yv = formatYearVenue({ year: item.year ?? item.paper.year, venue: item.venue ?? item.paper.venue });
     if (yv) metaParts.push(yv);
     metaParts.push(formatSuggestionDirection(item.direction));
+    if (isSecondaryTier(item.recommendation_tier)) {
+      metaParts.push(item.tier_reason?.trim() || "拓展参考");
+    }
     if (item.topic_name && topics.length > 1) {
       metaParts.push(item.topic_name);
     }

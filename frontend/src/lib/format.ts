@@ -3,6 +3,7 @@ import type {
   QuestionDirection,
   QuestionStatus,
   ReadingStatus,
+  RecommendationTier,
   TreeNodeRole,
 } from "../types/api";
 
@@ -199,6 +200,40 @@ export function formatReadingStatusBilingual(
 ): BilingualLabel | null {
   if (!status) return null;
   return READING_STATUS_BILINGUAL_MAP[status] ?? null;
+}
+
+const TIER_REASON_BILINGUAL_MAP: Record<string, BilingualLabel> = {
+  主线相关: { zh: "主线相关", en: "Mainline", compactEn: "Main" },
+  主线综述: { zh: "主线综述", en: "Survey", compactEn: "Survey" },
+  主线前沿: { zh: "主线前沿", en: "Frontier", compactEn: "Frontier" },
+  前置组件: { zh: "前置组件", en: "Prerequisite", compactEn: "Prereq" },
+  跨领域方法: { zh: "跨领域方法", en: "Cross-domain", compactEn: "Method" },
+  概念补课: { zh: "概念补课", en: "Concept", compactEn: "Concept" },
+};
+
+export function isSecondaryTier(
+  tier?: RecommendationTier | string | null,
+): boolean {
+  return tier === "secondary";
+}
+
+export function formatTierReasonBilingual(
+  tierReason?: string | null,
+  tier?: RecommendationTier | string | null,
+): BilingualLabel | null {
+  const cleaned = (tierReason ?? "").trim();
+  if (cleaned && TIER_REASON_BILINGUAL_MAP[cleaned]) {
+    return TIER_REASON_BILINGUAL_MAP[cleaned];
+  }
+  if (tier === "secondary") {
+    return cleaned
+      ? { zh: cleaned, en: "Secondary", compactEn: "Secondary" }
+      : { zh: "次要推荐", en: "Secondary", compactEn: "Secondary" };
+  }
+  if (cleaned) {
+    return { zh: cleaned, en: "Mainline", compactEn: "Main" };
+  }
+  return null;
 }
 
 export function formatBilingualText(

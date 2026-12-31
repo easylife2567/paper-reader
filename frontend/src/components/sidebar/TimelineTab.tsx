@@ -1,10 +1,11 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import {
   formatQuestionDirection,
   formatReadingStatus,
   formatYearVenue,
   isReadStatus,
+  isSecondaryTier,
 } from "../../lib/format";
 import type {
   Paper,
@@ -70,6 +71,7 @@ function MiniNeighborRow({
   isActivePaper,
   isBusy,
   isFavorite,
+  muted = false,
   onOpen,
   onSetAnchor,
   onToggleFavorite,
@@ -81,6 +83,7 @@ function MiniNeighborRow({
   isActivePaper: boolean;
   isBusy: boolean;
   isFavorite: boolean;
+  muted?: boolean;
   onOpen: () => void;
   onSetAnchor: () => void;
   onToggleFavorite: () => void;
@@ -88,6 +91,8 @@ function MiniNeighborRow({
 }) {
   const read = isReadStatus(node.reading_status);
   const statusLabel = formatReadingStatus(node.reading_status);
+  const tierHint =
+    muted && node.tier_reason?.trim() ? ` · ${node.tier_reason.trim()}` : "";
   const canHide =
     Boolean(onHide) &&
     (node.node_role === "candidate" || node.node_role === "question_leaf");
@@ -103,7 +108,9 @@ function MiniNeighborRow({
               ? "text-[#8C877E] hover:text-[#4C4943]"
               : isActivePaper
                 ? "text-[#1B1A18] font-medium"
-                : "text-[#2A2825] hover:text-[#1B1A18]"
+                : muted
+                  ? "text-[#5C5852] hover:text-[#1B1A18]"
+                  : "text-[#2A2825] hover:text-[#1B1A18]"
           }`}
         >
           {node.paper.title}
@@ -128,6 +135,7 @@ function MiniNeighborRow({
         <span className="text-[11.5px] text-[#8C877E] tabular-nums truncate">
           {formatYearVenue(node.paper)}
           {node.node_role === "history_anchor" ? " · 历史锚点" : ""}
+          {tierHint}
         </span>
 
         <div
@@ -194,6 +202,15 @@ export function TimelineTab({
   onOpenTreeView,
   onRefresh,
 }: TimelineTabProps) {
+  const [showSecondaryBackward, setShowSecondaryBackward] = useState(false);
+  const [showSecondaryForward, setShowSecondaryForward] = useState(false);
+
+  // Reset secondary drawers to collapsed when switching focus paper or topic
+  useEffect(() => {
+    setShowSecondaryBackward(false);
+    setShowSecondaryForward(false);
+  }, [activePaperId, tree?.topic.id]);
+
   const localContext = useMemo(() => {
     if (!tree) return null;
     const activeNodes = tree.nodes.filter((n) => n.status === "active");
@@ -251,6 +268,19 @@ export function TimelineTab({
     const allBackward = sortLocalNeighbors(Array.from(backwardMap.values()));
     const allForward = sortLocalNeighbors(Array.from(forwardMap.values()));
 
+    const primaryBackward = allBackward.filter(
+      (n) => !isSecondaryTier(n.recommendation_tier),
+    );
+    const secondaryBackward = allBackward.filter((n) =>
+      isSecondaryTier(n.recommendation_tier),
+    );
+    const primaryForward = allForward.filter(
+      (n) => !isSecondaryTier(n.recommendation_tier),
+    );
+    const secondaryForward = allForward.filter((n) =>
+      isSecondaryTier(n.recommendation_tier),
+    );
+
     // Question branches: open questions attached to focus paper first, then rest of topic
     const questionBranches: Array<{
       question: ResearchQuestion;
@@ -288,9 +318,13 @@ export function TimelineTab({
     return {
       focusNode,
       anchorNode,
-      backward: allBackward.slice(0, MAX_LOCAL_NEIGHBORS),
+      backward: primaryBackward.slice(0, MAX_LOCAL_NEIGHBORS),
+      totalPrimaryBackward: primaryBackward.length,
+      secondaryBackward,
       totalBackward: allBackward.length,
-      forward: allForward.slice(0, MAX_LOCAL_NEIGHBORS),
+      forward: primaryForward.slice(0, MAX_LOCAL_NEIGHBORS),
+      totalPrimaryForward: primaryForward.length,
+      secondaryForward,
       totalForward: allForward.length,
       questionBranches,
     };
@@ -327,8 +361,12 @@ export function TimelineTab({
     focusNode,
     anchorNode,
     backward,
+    totalPrimaryBackward,
+    secondaryBackward,
     totalBackward,
     forward,
+    totalPrimaryForward,
+    secondaryForward,
     totalForward,
     questionBranches,
   } = localContext;
@@ -426,22 +464,55 @@ export function TimelineTab({
                 />
               ))}
             </ul>
-            {totalBackward > MAX_LOCAL_NEIGHBORS && (
+            {totalPrimaryBackward > MAX_LOCAL_NEIGHBORS && (
               <button
                 type="button"
                 onClick={onOpenTreeView}
                 className="mt-1.5 text-[11.5px] text-[#7A756D] hover:text-[#1B1A18] transition-colors"
               >
-                还有 {totalBackward - MAX_LOCAL_NEIGHBORS} 篇前置，在文献树中查看 →
+                还有 {totalPrimaryBackward - MAX_LOCAL_NEIGHBORS} 篇主线前置，在文献树中查看 →
               </button>
             )}
           </>
-        ) : (
+        ) : secondaryBackward.length === 0 ? (
           <p className="py-2 text-[12px] text-[#A39E95]">
             {focusNode.root_reached
               ? "已达根基，暂无更早相关文献。"
               : "暂未展开前置文献，可点击「继续溯源」按需生长。"}
           </p>
+        ) : null}
+
+        {secondaryBackward.length > 0 && (
+          <div className="mt-2.5 pt-2 border-t border-[#F2EFE8]">
+            <button
+              type="button"
+              onClick={() => setShowSecondaryBackward((v) => !v)}
+              className="flex items-center gap-1 text-[11.5px] text-[#8C877E] hover:text-[#4C4943] transition-colors"
+            >
+              <span>前置组件 / 拓展参考（{secondaryBackward.length}）</span>
+              <span aria-hidden="true">{showSecondaryBackward ? "▾" : "▸"}</span>
+            </button>
+            {showSecondaryBackward && (
+              <ul className="mt-1.5 pl-2.5 border-l border-[#ECE8E0] divide-y divide-[#F2EFE8]">
+                {secondaryBackward.map((node) => (
+                  <MiniNeighborRow
+                    key={`mini-b-sec-${node.paper_id}`}
+                    node={node}
+                    direction="backward"
+                    muted
+                    isCurrentAnchor={node.paper_id === tree.current_anchor_id}
+                    isActivePaper={node.paper_id === activePaperId}
+                    isBusy={busyPaperId === node.paper_id}
+                    isFavorite={resolveFavorite(node.paper, favoriteOverrides)}
+                    onOpen={() => onOpenPaper(node.paper)}
+                    onSetAnchor={() => void onSetAnchor(node.paper)}
+                    onToggleFavorite={() => onToggleFavorite(node.paper)}
+                    onHide={() => void onHideNode(node.paper)}
+                  />
+                ))}
+              </ul>
+            )}
+          </div>
         )}
       </section>
 
@@ -484,22 +555,55 @@ export function TimelineTab({
                 />
               ))}
             </ul>
-            {totalForward > MAX_LOCAL_NEIGHBORS && (
+            {totalPrimaryForward > MAX_LOCAL_NEIGHBORS && (
               <button
                 type="button"
                 onClick={onOpenTreeView}
                 className="mt-1.5 text-[11.5px] text-[#7A756D] hover:text-[#1B1A18] transition-colors"
               >
-                还有 {totalForward - MAX_LOCAL_NEIGHBORS} 篇演进，在文献树中查看 →
+                还有 {totalPrimaryForward - MAX_LOCAL_NEIGHBORS} 篇主线演进，在文献树中查看 →
               </button>
             )}
           </>
-        ) : (
+        ) : secondaryForward.length === 0 ? (
           <p className="py-2 text-[12px] text-[#A39E95]">
             {focusNode.frontier_reached
               ? "已达前沿，暂无更新相关文献。"
               : "暂未展开演进文献，可点击「继续演进」按需生长。"}
           </p>
+        ) : null}
+
+        {secondaryForward.length > 0 && (
+          <div className="mt-2.5 pt-2 border-t border-[#F2EFE8]">
+            <button
+              type="button"
+              onClick={() => setShowSecondaryForward((v) => !v)}
+              className="flex items-center gap-1 text-[11.5px] text-[#8C877E] hover:text-[#4C4943] transition-colors"
+            >
+              <span>前置组件 / 拓展参考（{secondaryForward.length}）</span>
+              <span aria-hidden="true">{showSecondaryForward ? "▾" : "▸"}</span>
+            </button>
+            {showSecondaryForward && (
+              <ul className="mt-1.5 pl-2.5 border-l border-[#ECE8E0] divide-y divide-[#F2EFE8]">
+                {secondaryForward.map((node) => (
+                  <MiniNeighborRow
+                    key={`mini-f-sec-${node.paper_id}`}
+                    node={node}
+                    direction="forward"
+                    muted
+                    isCurrentAnchor={node.paper_id === tree.current_anchor_id}
+                    isActivePaper={node.paper_id === activePaperId}
+                    isBusy={busyPaperId === node.paper_id}
+                    isFavorite={resolveFavorite(node.paper, favoriteOverrides)}
+                    onOpen={() => onOpenPaper(node.paper)}
+                    onSetAnchor={() => void onSetAnchor(node.paper)}
+                    onToggleFavorite={() => onToggleFavorite(node.paper)}
+                    onHide={() => void onHideNode(node.paper)}
+                  />
+                ))}
+              </ul>
+            )}
+          </div>
         )}
       </section>
 

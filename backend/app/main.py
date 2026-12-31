@@ -68,6 +68,8 @@ from app.schemas import (
     TreeExpandResponseOut,
     TreeNodeActionRequest,
     TreeNodeActionResponseOut,
+    TreeTranslateTitlesRequest,
+    TreeTranslateTitlesResponseOut,
     VenueSettingsResponse,
 )
 from app.services.ai_service import (
@@ -121,6 +123,7 @@ from app.services.tree_service import (
     expand_tree_node,
     get_home_overview,
     get_topic_tree,
+    translate_topic_tree_titles,
 )
 from app.venues import load_venue_config
 
@@ -1275,6 +1278,27 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post(
+        "/api/topics/{topic_id}/tree/translate-titles",
+        response_model=TreeTranslateTitlesResponseOut,
+    )
+    async def post_translate_topic_tree_titles(
+        topic_id: str,
+        payload: TreeTranslateTitlesRequest | None = None,
+        db: Database = Depends(get_db),
+        llm: LLMClient = Depends(get_llm_client),
+    ) -> dict[str, Any]:
+        req = payload or TreeTranslateTitlesRequest()
+        try:
+            return await translate_topic_tree_titles(
+                db=db,
+                topic_id=topic_id,
+                llm_client=llm,
+                paper_ids=req.paper_ids,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     if app_settings.static_dir is not None and app_settings.static_dir.is_dir():
         static_root = app_settings.static_dir.resolve()

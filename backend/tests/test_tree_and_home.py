@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 from app.clients.academic import AcademicClient
 from app.config import BACKEND_DIR, Settings
 from app.db import Database, upsert_citation_edge, upsert_paper, utc_now_iso
+from app.llm import LLMClient, LLMSettingsStore
 from app.main import create_app
 from app.services.pdf_service import digest_cache_path
 
@@ -862,5 +864,191 @@ def test_tree_node_action_accepts_backfill_alias(tmp_path: Path) -> None:
         assert len(body["refilled_paper_ids"]) == 1
         assert body["refilled_paper_ids"][0] != target_hide_id
         assert body["tree"]["hidden_count"] == 1
+
+
+def test_papers_title_zh_idempotent_migration(tmp_path: Path) -> None:
+    """Legacy SQLite DBs without papers.title_zh migrate cleanly and idempotently."""
+    db_path = tmp_path / "legacy_title_zh.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE papers (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            authors TEXT NOT NULL DEFAULT '[]',
+            year INTEGER,
+            venue TEXT,
+            venue_tier REAL NOT NULL DEFAULT 0.0,
+            abstract TEXT,
+            arxiv_id TEXT,
+            doi TEXT,
+            openalex_id TEXT,
+            pdf_path TEXT,
+            citation_count INTEGER NOT NULL DEFAULT 0,
+            role_tag TEXT,
+            is_seed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO papers (id, title, created_at)
+        VALUES ('pap_old', 'Attention Is All You Need', '2026-01-01T00:00:00Z');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    db = Database(db_path)
+    db.init()
+    db.init()  # Second init must stay idempotent
+
+    with db.connection() as c:
+        cols = {r["name"] for r in c.execute("PRAGMA table_info(papers)").fetchall()}
+        assert "title_zh" in cols
+        row = c.execute("SELECT title, title_zh FROM papers WHERE id = 'pap_old'").fetchone()
+        assert row is not None
+        assert row["title"] == "Attention Is All You Need"
+        assert row["title_zh"] is None
+
+
+def test_translate_tree_titles_graceful_without_api_key(tmp_path: Path) -> None:
+    """POST /tree/translate-titles returns HTTP 200 gracefully when LLM API key is missing."""
+    settings = _make_settings(tmp_path)
+    llm_store = LLMSettingsStore(settings.resolved_llm_settings_path)
+    app = create_app(
+        settings=settings,
+        academic_client=_offline_academic_client(),
+        llm_settings_store=llm_store,
+        llm_client=LLMClient(llm_store),
+        now_provider=lambda: FIXED_NOW,
+    )
+
+    with TestClient(app) as client:
+        ids = _seed_dag_fixture(app, settings)
+        topic_id = ids["topic_id"]
+        client.get(f"/api/topics/{topic_id}/tree")
+
+        resp = client.post(f"/api/topics/{topic_id}/tree/translate-titles", json={})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["translated_count"] == 0
+        assert data["translations"] == {}
+        assert data["skipped_reason"] is not None
+
+
+def test_translate_tree_titles_batch_cache_and_tree_exposure(tmp_path: Path) -> None:
+    """Batch-translates missing English tree titles, caches into papers.title_zh (0 LLM on 2nd call),
+    sanitizes bad surrogates/empty values, preserves authoritative English title, and exposes title_zh in GET /tree.
+    """
+    settings = _make_settings(tmp_path)
+    llm_store = LLMSettingsStore(settings.resolved_llm_settings_path)
+    llm_store.update(
+        base_url="https://mock.llm.local/v1",
+        model="mock-chat",
+        api_key="sk-tree-title-test",
+    )
+
+    llm_calls: list[dict[str, Any]] = []
+    target_second_id_box: list[str] = []
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        llm_calls.append(payload)
+        user_msg = payload["messages"][-1]["content"]
+        requested_map: dict[str, str] = json.loads(user_msg)
+        second_id = target_second_id_box[0] if target_second_id_box else ""
+        translated: dict[str, str] = {}
+        for pid, eng_title in requested_map.items():
+            if pid == "pap_a":
+                translated[pid] = "注意力机制即全部"
+            elif pid == second_id:
+                # Include a broken surrogate char to verify sanitize_utf8_text cleaning
+                translated[pid] = "BERT\ud800：双向编码器预训练表征"
+            else:
+                translated[pid] = f"译文：{eng_title[:16]}"
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"content": json.dumps(translated, ensure_ascii=True)},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    app = create_app(
+        settings=settings,
+        academic_client=_offline_academic_client(),
+        llm_settings_store=llm_store,
+        llm_client=LLMClient(llm_store, transport=httpx.MockTransport(llm_handler)),
+        now_provider=lambda: FIXED_NOW,
+    )
+
+    with TestClient(app) as client:
+        ids = _seed_dag_fixture(app, settings)
+        topic_id = ids["topic_id"]
+        tree_before = client.get(f"/api/topics/{topic_id}/tree").json()
+        assert all(n["title_zh"] is None and n["paper"]["title_zh"] is None for n in tree_before["nodes"])
+        second_en_id = next(n["paper_id"] for n in tree_before["nodes"] if n["paper_id"] != "pap_a")
+        target_second_id_box.append(second_en_id)
+
+        # Add one pure Chinese paper in the tree to verify it is NOT sent to LLM
+        with app.state.db.connection() as conn:
+            upsert_paper(
+                conn,
+                {
+                    "id": "pap_zh_native",
+                    "title": "社会模拟中的个体异质性研究综述",
+                    "year": 2025,
+                    "venue": "计算机学报",
+                    "venue_tier": 0.65,
+                },
+            )
+            now_iso = utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO topic_tree_nodes (
+                    topic_id, paper_id, node_role, status, direction, created_at, updated_at
+                ) VALUES (?, 'pap_zh_native', 'candidate', 'active', 'forward', ?, ?)
+                """,
+                (topic_id, now_iso, now_iso),
+            )
+
+        # First call: translates requested English active nodes in a single batch
+        r1 = client.post(
+            f"/api/topics/{topic_id}/tree/translate-titles",
+            json={"paper_ids": ["pap_a", second_en_id, "pap_zh_native"]},
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert len(llm_calls) == 1
+        assert llm_calls[0].get("thinking") == {"type": "disabled"}
+        sent_ids = set(json.loads(llm_calls[0]["messages"][-1]["content"]).keys())
+        assert sent_ids == {"pap_a", second_en_id}
+        assert "pap_zh_native" not in sent_ids
+        assert d1["translated_count"] == 2
+        assert d1["translations"]["pap_a"] == "注意力机制即全部"
+        assert "\ud800" not in d1["translations"][second_en_id]
+        assert "BERT" in d1["translations"][second_en_id]
+
+        # Second call for same paper_ids: 100% cache hit -> 0 extra LLM calls
+        r2 = client.post(
+            f"/api/topics/{topic_id}/tree/translate-titles",
+            json={"paper_ids": ["pap_a", second_en_id, "pap_zh_native"]},
+        )
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert len(llm_calls) == 1
+        assert d2["translated_count"] == 0
+        assert d2["translations"]["pap_a"] == "注意力机制即全部"
+
+        # GET /api/topics/{id}/tree exposes persisted title_zh while keeping authoritative English title intact
+        tree_after = client.get(f"/api/topics/{topic_id}/tree").json()
+        by_id = {n["paper_id"]: n for n in tree_after["nodes"]}
+        assert by_id["pap_a"]["title_zh"] == "注意力机制即全部"
+        assert by_id["pap_a"]["paper"]["title_zh"] == "注意力机制即全部"
+        assert by_id["pap_a"]["paper"]["title"] == "Attention Is All You Need"
+        assert by_id[second_en_id]["title_zh"] == d1["translations"][second_en_id]
+
 
 

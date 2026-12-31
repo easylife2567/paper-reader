@@ -42,6 +42,7 @@ class ReadingStateUpdate(BaseModel):
 class PaperOut(BaseModel):
     id: str
     title: str
+    title_zh: str | None = None
     authors: list[str] = Field(default_factory=list)
     year: int | None = None
     venue: str | None = None
@@ -332,6 +333,7 @@ class AnchorSwitchResponse(BaseModel):
 
 class TimelineNodeOut(BaseModel):
     paper: PaperOut
+    title_zh: str | None = None
     reading_state: ReadingStateOut | None = None
     relation_type: str
     score: float | None = None
@@ -611,6 +613,7 @@ class TopicTreeNodeOut(BaseModel):
     topic_id: str
     paper_id: str
     paper: PaperOut
+    title_zh: str | None = None
     node_role: TreeNodeRole
     status: TreeNodeStatus
     discovered_from_paper_id: str | None = None
@@ -694,6 +697,16 @@ class TreeNodeActionResponseOut(BaseModel):
     refilled_paper_ids: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     tree: TopicTreeOut
+
+
+class TreeTranslateTitlesRequest(BaseModel):
+    paper_ids: list[str] | None = None
+
+
+class TreeTranslateTitlesResponseOut(BaseModel):
+    translations: dict[str, str] = Field(default_factory=dict)
+    translated_count: int = 0
+    skipped_reason: str | None = None
 
 
 class HomeContinuePaperOut(BaseModel):

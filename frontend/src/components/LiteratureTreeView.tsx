@@ -8,7 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 
-import { getTopicTree } from "../lib/api";
+import { getTopicTree, translateTopicTreeTitles } from "../lib/api";
 import {
   formatAuthors,
   formatBilingualText,
@@ -200,6 +200,33 @@ function resolveFavorite(
   return ov ? ov.is_favorite : Boolean(paper.is_favorite);
 }
 
+function needsZhTitleTranslation(title?: string | null): boolean {
+  const cleaned = (title ?? "").trim();
+  if (!cleaned) return false;
+  const enWords = cleaned.match(/[A-Za-z]{2,}/g)?.length ?? 0;
+  if (enWords === 0) return false;
+  const zhChars = cleaned.match(/[\u4e00-\u9fff]/g)?.length ?? 0;
+  if (zhChars >= 4 && zhChars >= enWords * 2) return false;
+  return true;
+}
+
+function resolveNodeTitleZh(
+  node: TopicTreeNode,
+  overrides: Record<string, string>,
+): string | null {
+  const candidate = (
+    overrides[node.paper_id] ??
+    node.title_zh ??
+    node.paper.title_zh ??
+    ""
+  ).trim();
+  if (!candidate) return null;
+  if (candidate.toLowerCase() === node.paper.title.trim().toLowerCase()) {
+    return null;
+  }
+  return candidate;
+}
+
 function getNodeDimensions(role: TreeNodeRole): { w: number; h: number } {
   if (role === "current_anchor" || role === "history_anchor") {
     return { w: ANCHOR_W, h: ANCHOR_H };
@@ -339,6 +366,11 @@ export function LiteratureTreeView({
   const [collapseUnreadBranches, setCollapseUnreadBranches] = useState(false);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [titleZhOverrides, setTitleZhOverrides] = useState<Record<string, string>>({});
+  const titleZhOverridesRef = useRef(titleZhOverrides);
+  titleZhOverridesRef.current = titleZhOverrides;
+  const requestedTitleKeysRef = useRef<Set<string>>(new Set());
+  const inFlightTitleKeysRef = useRef<Set<string>>(new Set());
 
   // Hidden nodes recovery popover
   const [hiddenDrawerOpen, setHiddenDrawerOpen] = useState(false);
@@ -389,6 +421,8 @@ export function LiteratureTreeView({
   const suppressClickRef = useRef(false);
 
   const topicId = tree?.topic.id ?? null;
+  const activeTopicIdRef = useRef<string | null>(topicId);
+  activeTopicIdRef.current = topicId;
   const currentAnchorId = tree?.current_anchor_id ?? null;
   const highlightedSet = useMemo(
     () => new Set(highlightedPaperIds),
@@ -401,7 +435,56 @@ export function LiteratureTreeView({
     setHiddenNodes([]);
     setHoveredId(null);
     setSelectedId(null);
+    setTitleZhOverrides({});
   }, [topicId]);
+
+  // Silently batch-translate missing English paper titles in the background without moving viewport
+  useEffect(() => {
+    if (!tree || !topicId) return;
+    const currentOverrides = titleZhOverridesRef.current;
+    const pendingIds: string[] = [];
+    for (const node of tree.nodes) {
+      if (node.status !== "active") continue;
+      const existingZh = resolveNodeTitleZh(node, currentOverrides);
+      if (existingZh) continue;
+      if (!needsZhTitleTranslation(node.paper.title)) continue;
+      const key = `${topicId}:${node.paper_id}`;
+      if (
+        requestedTitleKeysRef.current.has(key) ||
+        inFlightTitleKeysRef.current.has(key)
+      ) {
+        continue;
+      }
+      pendingIds.push(node.paper_id);
+    }
+
+    if (pendingIds.length === 0) return;
+
+    const batchKeys = pendingIds.map((pid) => `${topicId}:${pid}`);
+    for (const key of batchKeys) {
+      inFlightTitleKeysRef.current.add(key);
+    }
+
+    const requestTopicId = topicId;
+    void translateTopicTreeTitles(requestTopicId, pendingIds)
+      .then((res) => {
+        for (const key of batchKeys) {
+          inFlightTitleKeysRef.current.delete(key);
+          requestedTitleKeysRef.current.add(key);
+        }
+        if (activeTopicIdRef.current !== requestTopicId) return;
+        const incoming = res.translations ?? {};
+        if (Object.keys(incoming).length > 0) {
+          setTitleZhOverrides((prev) => ({ ...prev, ...incoming }));
+        }
+      })
+      .catch(() => {
+        for (const key of batchKeys) {
+          inFlightTitleKeysRef.current.delete(key);
+          requestedTitleKeysRef.current.add(key);
+        }
+      });
+  }, [tree, topicId]);
 
   useEffect(() => {
     if (!tree || tree.hidden_count === 0) {
@@ -2200,6 +2283,14 @@ export function LiteratureTreeView({
             const read = isReadStatus(node.reading_status);
             const statusBilingual = formatReadingStatusBilingual(node.reading_status);
             const roleBilingual = formatTreeNodeRoleBilingual(role);
+            const titleZh = resolveNodeTitleZh(node, titleZhOverrides);
+            const showEnglishOnHover = Boolean(titleZh && isHovered);
+            const displayedTitle = showEnglishOnHover
+              ? node.paper.title
+              : (titleZh ?? node.paper.title);
+            const titleTooltip = titleZh
+              ? `${node.paper.title}（悬停查看英文原名，单击锁定关系，双击进入精读）`
+              : `${node.paper.title}（单击锁定关系，双击进入精读）`;
             const fav = resolveFavorite(node.paper, favoriteOverrides);
             const questionText = node.question_id
               ? questionMap.get(node.question_id) ?? null
@@ -2319,10 +2410,10 @@ export function LiteratureTreeView({
                   </span>
                 )}
 
-                {/* Title row + quiet FavoriteButton (single-click selects card; double-click or 精读 opens reader) */}
+                {/* Title row + quiet FavoriteButton (default Chinese title, hover switches to English original) */}
                 <div className="flex items-start justify-between gap-2 min-w-0">
                   <div
-                    title={`${node.paper.title}（单击锁定关系，双击进入精读）`}
+                    title={titleTooltip}
                     className={`text-left leading-[1.35] line-clamp-2 transition-colors ${
                       isCurrentAnchor
                         ? "font-paper-serif text-[13.5px] font-medium text-[#1B1A18]"
@@ -2339,7 +2430,7 @@ export function LiteratureTreeView({
                                 : "font-paper-serif text-[12.5px] font-medium text-[#2A2825]"
                     }`}
                   >
-                    {node.paper.title}
+                    {displayedTitle}
                   </div>
 
                   <div className="shrink-0 pt-0.5">
@@ -2599,9 +2690,24 @@ export function LiteratureTreeView({
                 </div>
               </div>
 
-              <p className="mt-1 font-paper-serif text-[13.5px] font-medium text-[#1B1A18] leading-snug">
-                {inspectedNode.paper.title}
-              </p>
+              {(() => {
+                const inspectedTitleZh = resolveNodeTitleZh(
+                  inspectedNode,
+                  titleZhOverrides,
+                );
+                return (
+                  <>
+                    <p className="mt-1 font-paper-serif text-[13.5px] font-medium text-[#1B1A18] leading-snug select-text">
+                      {inspectedTitleZh ?? inspectedNode.paper.title}
+                    </p>
+                    {inspectedTitleZh && (
+                      <p className="mt-0.5 text-[11.5px] leading-snug text-[#7A756D] select-text">
+                        {inspectedNode.paper.title}
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
 
               {inspectedNode.paper.authors.length > 0 && (
                 <p className="mt-0.5 text-[11.5px] text-[#8C877E] truncate">
@@ -2643,6 +2749,10 @@ export function LiteratureTreeView({
                         {focusRelations.upstreamEdges.map((edge) => {
                           const targetNode = layout.posById.get(edge.fromId)?.node;
                           if (!targetNode) return null;
+                          const targetZh = resolveNodeTitleZh(
+                            targetNode,
+                            titleZhOverrides,
+                          );
                           return (
                             <li key={`up-${edge.key}`}>
                               <button
@@ -2654,7 +2764,7 @@ export function LiteratureTreeView({
                                 title={`点击定位并选中：${targetNode.paper.title}`}
                               >
                                 <p className="text-[11.5px] text-[#2A2825] group-hover:text-[#1B1A18] leading-snug line-clamp-1 font-paper-serif">
-                                  {targetNode.paper.title}
+                                  {targetZh ?? targetNode.paper.title}
                                 </p>
                                 <p className="text-[10.5px] text-[#8C877E] tabular-nums truncate">
                                   {targetNode.paper.year ?? "未知年份"} ·{" "}
@@ -2696,6 +2806,10 @@ export function LiteratureTreeView({
                         {focusRelations.downstreamEdges.map((edge) => {
                           const targetNode = layout.posById.get(edge.toId)?.node;
                           if (!targetNode) return null;
+                          const targetZh = resolveNodeTitleZh(
+                            targetNode,
+                            titleZhOverrides,
+                          );
                           return (
                             <li key={`down-${edge.key}`}>
                               <button
@@ -2707,7 +2821,7 @@ export function LiteratureTreeView({
                                 title={`点击定位并选中：${targetNode.paper.title}`}
                               >
                                 <p className="text-[11.5px] text-[#2A2825] group-hover:text-[#1B1A18] leading-snug line-clamp-1 font-paper-serif">
-                                  {targetNode.paper.title}
+                                  {targetZh ?? targetNode.paper.title}
                                 </p>
                                 <p className="text-[10.5px] text-[#8C877E] tabular-nums truncate">
                                   {targetNode.paper.year ?? "未知年份"} ·{" "}

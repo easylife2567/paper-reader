@@ -3015,6 +3015,7 @@ def get_topic_timeline(
             rels = (rels_map or {}).get(pid, set())
             return {
                 "paper": item["paper"],
+                "title_zh": item["paper"].get("title_zh"),
                 "reading_state": reading_map.get(pid),
                 "relation_type": _resolve_timeline_relation(item, rels, rel_fallback),
                 "score": item["score"],
@@ -3077,6 +3078,7 @@ def get_topic_timeline(
         "topic": topic,
         "anchor": {
             "paper": _format_paper_out(anchor_paper),
+            "title_zh": anchor_paper.get("title_zh"),
             "reading_state": reading_map.get(anchor_id),
             "relation_type": "anchor",
             "score": None,

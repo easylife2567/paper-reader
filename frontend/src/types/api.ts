@@ -42,6 +42,7 @@ export interface TopicSummary {
 export interface Paper {
   id: string;
   title: string;
+  title_zh?: string | null;
   authors: string[];
   year: number | null;
   venue: string | null;
@@ -213,6 +214,7 @@ export interface AnchorSwitchResponse {
 
 export interface TimelineNode {
   paper: Paper;
+  title_zh?: string | null;
   reading_state: ReadingState | null;
   relation_type: string;
   score: number | null;
@@ -464,6 +466,7 @@ export interface TopicTreeNode {
   topic_id: string;
   paper_id: string;
   paper: Paper;
+  title_zh?: string | null;
   node_role: TreeNodeRole;
   status: TreeNodeStatus;
   discovered_from_paper_id: string | null;
@@ -532,6 +535,12 @@ export interface TreeNodeActionResponse {
   refilled_paper_ids: string[];
   warnings: string[];
   tree: TopicTree;
+}
+
+export interface TreeTranslateTitlesResponse {
+  translations: Record<string, string>;
+  translated_count: number;
+  skipped_reason?: string | null;
 }
 
 export interface HomeContinuePaper {

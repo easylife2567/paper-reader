@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,10 +19,10 @@ from app.db import (
     utc_now_iso,
 )
 from app.identifiers import is_dedupable_title_key, normalize_title_key
-from app.llm import LLMClient
+from app.llm import LLMClient, LLMNotConfiguredError, LLMServiceError
 from app.recommender_config import RecommenderConfigStore
 from app.services.intent_service import resolve_topic_intent
-from app.services.pdf_service import digest_cache_path
+from app.services.pdf_service import digest_cache_path, sanitize_utf8_text
 from app.services.recommendation_service import (
     _SURVEY_RE,
     _collect_identity_sets,
@@ -37,6 +39,12 @@ from app.services.recommendation_service import (
     is_survey_paper,
 )
 from app.venues import load_venue_config
+
+logger = logging.getLogger(__name__)
+
+_ZH_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_EN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+_TRANSLATE_TITLES_BATCH_SIZE = 20
 
 _ROLE_PRIORITY: dict[str, int] = {
     "question_leaf": 1,
@@ -1632,7 +1640,7 @@ def get_topic_tree(
         node_rows = conn.execute(
             """
             SELECT n.*,
-                   p.title, p.authors, p.year, p.venue, p.venue_tier, p.abstract,
+                   p.title, p.title_zh, p.authors, p.year, p.venue, p.venue_tier, p.abstract,
                    p.arxiv_id, p.doi, p.openalex_id, p.pdf_path, p.citation_count,
                    p.role_tag, p.is_seed, p.is_favorite, p.favorited_at,
                    p.created_at AS paper_created_at
@@ -1703,6 +1711,7 @@ def get_topic_tree(
                 {
                     "id": pid,
                     "title": row["title"],
+                    "title_zh": row["title_zh"],
                     "authors": row["authors"],
                     "year": row["year"],
                     "venue": row["venue"],
@@ -1733,6 +1742,7 @@ def get_topic_tree(
                 "topic_id": row["topic_id"],
                 "paper_id": pid,
                 "paper": paper_dict,
+                "title_zh": paper_dict.get("title_zh"),
                 "node_role": row["node_role"],
                 "status": status,
                 "discovered_from_paper_id": row["discovered_from_paper_id"],
@@ -2092,4 +2102,221 @@ def get_home_overview(
             "favorites": fav_papers_count,
             "all": all_papers_count,
         },
+    }
+
+
+def _needs_zh_translation(title: str | None) -> bool:
+    cleaned = " ".join((title or "").strip().split())
+    if not cleaned:
+        return False
+    en_words = len(_EN_WORD_RE.findall(cleaned))
+    if en_words == 0:
+        return False
+    zh_chars = len(_ZH_CHAR_RE.findall(cleaned))
+    if zh_chars >= 4 and zh_chars >= en_words * 2:
+        return False
+    return True
+
+
+def _clean_translated_title(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = sanitize_utf8_text(raw).replace("\r", " ").replace("\n", " ")
+    cleaned = " ".join(cleaned.split()).strip()
+    if len(cleaned) >= 2 and (
+        (cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"', "`"))
+        or (cleaned.startswith("《") and cleaned.endswith("》"))
+        or (cleaned.startswith("“") and cleaned.endswith("”"))
+    ):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned or None
+
+
+def _parse_title_translations_payload(
+    raw_text: str,
+    valid_ids: set[str],
+) -> dict[str, str]:
+    text = raw_text.strip()
+    if not text:
+        return {}
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text).strip()
+
+    parsed: Any = None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        obj_start = text.find("{")
+        obj_end = text.rfind("}")
+        arr_start = text.find("[")
+        arr_end = text.rfind("]")
+        candidates: list[str] = []
+        if obj_start != -1 and obj_end > obj_start:
+            candidates.append(text[obj_start : obj_end + 1])
+        if arr_start != -1 and arr_end > arr_start:
+            candidates.append(text[arr_start : arr_end + 1])
+        for cand in candidates:
+            try:
+                parsed = json.loads(cand)
+                break
+            except json.JSONDecodeError:
+                continue
+
+    if parsed is None:
+        return {}
+
+    raw_map: dict[str, Any] = {}
+    if isinstance(parsed, dict):
+        inner = parsed.get("translations")
+        if isinstance(inner, dict):
+            raw_map = inner
+        elif isinstance(inner, list):
+            for entry in inner:
+                if isinstance(entry, dict):
+                    pid = entry.get("paper_id") or entry.get("id")
+                    tzh = entry.get("title_zh") or entry.get("translation") or entry.get("zh")
+                    if isinstance(pid, str):
+                        raw_map[pid] = tzh
+        else:
+            raw_map = parsed
+    elif isinstance(parsed, list):
+        for entry in parsed:
+            if isinstance(entry, dict):
+                pid = entry.get("paper_id") or entry.get("id")
+                tzh = entry.get("title_zh") or entry.get("translation") or entry.get("zh")
+                if isinstance(pid, str):
+                    raw_map[pid] = tzh
+
+    out: dict[str, str] = {}
+    for pid, val in raw_map.items():
+        if pid not in valid_ids:
+            continue
+        cleaned = _clean_translated_title(val)
+        if cleaned:
+            out[pid] = cleaned
+    return out
+
+
+async def translate_topic_tree_titles(
+    *,
+    db: Database,
+    topic_id: str,
+    llm_client: LLMClient | None,
+    paper_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Batch-translate missing English paper titles in a topic tree into concise Chinese
+    and persist them to papers.title_zh without blocking initial tree rendering."""
+    with db.connection() as conn:
+        topic_row = conn.execute(
+            "SELECT id FROM topics WHERE id = ?",
+            (topic_id,),
+        ).fetchone()
+        if topic_row is None:
+            raise LookupError(f"Topic not found: {topic_id}")
+
+        params: list[Any] = [topic_id]
+        sql = """
+            SELECT p.id, p.title, p.title_zh
+            FROM topic_tree_nodes n
+            JOIN papers p ON p.id = n.paper_id
+            WHERE n.topic_id = ? AND n.status = 'active'
+        """
+        if paper_ids:
+            dedup_ids = list(dict.fromkeys(pid.strip() for pid in paper_ids if pid and pid.strip()))
+            if not dedup_ids:
+                return {"translations": {}, "translated_count": 0, "skipped_reason": None}
+            placeholders = ",".join("?" for _ in dedup_ids)
+            sql += f" AND n.paper_id IN ({placeholders})"
+            params.extend(dedup_ids)
+        sql += " ORDER BY n.created_at ASC"
+        rows = conn.execute(sql, tuple(params)).fetchall()
+
+    translations: dict[str, str] = {}
+    pending: list[tuple[str, str]] = []
+
+    for row in rows:
+        pid = row["id"]
+        existing_zh = (row["title_zh"] or "").strip()
+        if existing_zh:
+            translations[pid] = existing_zh
+            continue
+        raw_title = (row["title"] or "").strip()
+        if _needs_zh_translation(raw_title):
+            pending.append((pid, raw_title))
+
+    if not pending:
+        return {
+            "translations": translations,
+            "translated_count": 0,
+            "skipped_reason": None,
+        }
+
+    has_key = False
+    if llm_client is not None:
+        try:
+            has_key = bool(llm_client.settings_store.get().api_key.strip())
+        except Exception:
+            has_key = False
+
+    if llm_client is None or not has_key:
+        return {
+            "translations": translations,
+            "translated_count": 0,
+            "skipped_reason": "未配置 API Key，暂无法批量翻译标题",
+        }
+
+    system_prompt = (
+        "你是学术论文标题翻译助手。请将输入的英文学术论文标题批量翻译为简洁、准确、自然的中文学术标题。\n"
+        "要求：\n"
+        "1. 保留论文专有模型名与常用缩写（如 GASim、OASIS、LLM、GAT、GNN、BART、ABM、Faiss、RAG 等），"
+        "例如 'GASim: A Graph-Accelerated Hybrid Framework for Social Simulation' 可译为 "
+        "'GASim：面向社会模拟的图加速混合框架'。\n"
+        "2. 只输出严格 JSON 对象，键为输入中的 paper_id，值为对应的中文标题字符串；不要输出任何额外说明或 Markdown。"
+    )
+
+    translated_count = 0
+    skipped_reason: str | None = None
+
+    for start in range(0, len(pending), _TRANSLATE_TITLES_BATCH_SIZE):
+        batch = pending[start : start + _TRANSLATE_TITLES_BATCH_SIZE]
+        batch_payload = {pid: sanitize_utf8_text(title) for pid, title in batch}
+        valid_ids = {pid for pid, _ in batch}
+
+        try:
+            reply = await llm_client.chat_completion(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {
+                        "role": "user",
+                        "content": json.dumps(batch_payload, ensure_ascii=False),
+                    },
+                ],
+                temperature=0.1,
+                max_tokens=2048,
+                disable_thinking=True,
+            )
+            parsed = _parse_title_translations_payload(reply, valid_ids)
+        except LLMNotConfiguredError as exc:
+            skipped_reason = str(exc)
+            break
+        except (LLMServiceError, Exception) as exc:
+            logger.warning("Batch title translation failed for topic %s: %s", topic_id, exc)
+            skipped_reason = f"标题翻译暂不可用：{exc}"
+            break
+
+        if parsed:
+            with db.connection() as conn:
+                for pid, title_zh in parsed.items():
+                    conn.execute(
+                        "UPDATE papers SET title_zh = ? WHERE id = ?",
+                        (title_zh, pid),
+                    )
+                    translations[pid] = title_zh
+                    translated_count += 1
+
+    return {
+        "translations": translations,
+        "translated_count": translated_count,
+        "skipped_reason": skipped_reason,
     }

@@ -17,6 +17,7 @@ PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS papers (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
+    title_zh TEXT,
     authors TEXT NOT NULL DEFAULT '[]',
     year INTEGER,
     venue TEXT,
@@ -190,6 +191,8 @@ def _ensure_papers_favorite_columns(conn: sqlite3.Connection) -> None:
         row["name"]
         for row in conn.execute("PRAGMA table_info(papers)").fetchall()
     }
+    if "title_zh" not in cols:
+        conn.execute("ALTER TABLE papers ADD COLUMN title_zh TEXT")
     if "is_favorite" not in cols:
         conn.execute(
             "ALTER TABLE papers ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0"
@@ -261,6 +264,7 @@ def serialize_paper_row(row: sqlite3.Row) -> dict[str, Any]:
             data["authors"] = json.loads(raw_authors)
         except json.JSONDecodeError:
             data["authors"] = []
+    data["title_zh"] = data.get("title_zh")
     data["is_seed"] = bool(data.get("is_seed", 0))
     data["is_favorite"] = bool(data.get("is_favorite", 0))
     data["favorited_at"] = data.get("favorited_at")

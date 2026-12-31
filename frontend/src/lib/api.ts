@@ -36,6 +36,7 @@ import type {
   TreeExpandResponse,
   TreeNodeAction,
   TreeNodeActionResponse,
+  TreeTranslateTitlesResponse,
 } from "../types/api";
 
 export class ApiError extends Error {
@@ -611,6 +612,22 @@ export async function applyTopicTreeNodeAction(
         action: payload.action,
         refill: payload.refill ?? true,
       }),
+    },
+  );
+}
+
+export async function translateTopicTreeTitles(
+  topicId: string,
+  paperIds?: string[],
+): Promise<TreeTranslateTitlesResponse> {
+  return requestJson<TreeTranslateTitlesResponse>(
+    `/api/topics/${encodeURIComponent(topicId)}/tree/translate-titles`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(
+        paperIds && paperIds.length > 0 ? { paper_ids: paperIds } : {},
+      ),
     },
   );
 }
